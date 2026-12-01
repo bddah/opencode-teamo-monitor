@@ -1,0 +1,11 @@
+{
+  "name": "teamo-monitor",
+  "version": "1.1.0",
+  "type": "module",
+  "devDependencies": {
+    "@opencode/plugin": "latest",
+    "solid-js": "^1.9.0",
+    "vite": "^7.0.0",
+    "vite-plugin-solid": "^2.11.0"
+  }
+}

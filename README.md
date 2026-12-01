@@ -1,0 +1,81 @@
+# opencode-teamo-monitor
+
+Плагины OpenCode V2 для мониторинга цен [TeamoRouter](https://teamorouter.com/#pricing) и отображения моделей с лучшим соотношением **цена / качество** через **Pareto frontier** в OpenCode Desktop.
+
+## Возможности
+
+- **Фоновый мониторинг**: раз в час забирает прайс с `teamorouter.com/models`, хранит историю снапшотов, фиксирует изменения цен (>5%), новых и исчезнувших моделей.
+- **Инструменты агента** (namespace `teamo`): `best_value`, `prices`, `changes`, `status`.
+- **GUI-панель Pareto frontier** в Desktop: ось X — цена $/1M (лог. шкала), ось Y — качество (0–100), голубая линия — недоминируемые модели. При наведении на любую точку — полное название и метрики, по клику — карточка деталей.
+- **Кнопки**: «Обновить модели» (синхронизация списка с сайтом + добавление новых моделей в карту качества) и «Обновить» (обновление цен).
+- **RPC-мост** между server- и GUI-частью (`snapshot` / `refresh` / `updateModels`).
+
+## Структура
+
+```
+teamo-monitor/    — server-часть: мониторинг, инструменты, RPC, карта качества
+  index.ts
+  rpc.ts
+  quality.json
+  package.json
+teamo-pareto/     — GUI-часть: панель Pareto frontier (Solid + SVG)
+  gui-experimental.tsx   — исходник
+  gui-experimental.cjs   — собранный бандл (готов к использованию)
+  rpc.ts
+  vite.config.ts
+  package.json
+```
+
+## Установка
+
+1. Склонировать в глобальную папку плагинов OpenCode:
+
+```sh
+git clone <this-repo> ~/.config/opencode/plugins/opencode-teamo-monitor
+```
+
+2. Добавить в `~/.config/opencode/opencode.jsonc`:
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "./plugins/opencode-teamo-monitor/teamo-monitor",
+      "options": {
+        "intervalMinutes": 60,
+        "changeThresholdPct": 5,
+        "defaultLimit": 10,
+        "excludeFree": true,
+        "maxSnapshots": 200,
+        "notify": "file"
+      }
+    },
+    "./plugins/opencode-teamo-monitor/teamo-pareto"
+  ]
+}
+```
+
+3. Перезапустить OpenCode Desktop (GUI подхватывается при старте приложения).
+
+**Важно**: GUI вынесен в отдельный плагин (`teamo-pareto`) с единственным `exports["./gui-experimental"]`. Это необходимо — в гибридном плагине (server + GUI) OpenCode не находит GUI-часть.
+
+## Метрика «цена/качество»
+
+- Цены — вживую из HTML-таблицы teamorouter.com (server-rendered, без JS).
+- Качество (0–100) — из редактируемой карты `teamo-monitor/quality.json` (seed; основан на arena.ai/leaderboard/agent и категориях моделей). Неизвестные модели получают `fallback`-оценку.
+- `value = quality / (input + output)` в USD за 1M токенов. Free-модели (цена ~0) по умолчанию исключаются из топа.
+-Точка на Pareto frontier — модель, которую не доминирует никакая другая (нет модели с качеством ≥ и ценой ≤ одновременно).
+
+> arena.ai/lmarena.ai закрыты Cloudflare (403), поэтому оценки качества хранятся локально в `quality.json` и редактируются вручную.
+
+## Сборка GUI после изменений
+
+```sh
+cd teamo-pareto
+npm install
+npx vite build   # пересобирает gui-experimental.cjs
+```
+
+## Лицензия
+
+MIT
