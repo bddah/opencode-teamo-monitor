@@ -3,6 +3,135 @@ import { Command, MenuItem, Panel, Plugin, Slot, type PanelTab } from "@opencode
 import { TeamoRpc, type ModelWire } from "./rpc"
 
 // ---------------------------------------------------------------------------
+// i18n (EN / RU), выбор сохраняется в localStorage
+// ---------------------------------------------------------------------------
+
+type Lang = "en" | "ru"
+const LANG_KEY = "teamo-pareto:lang"
+
+function readLang(): Lang {
+  try {
+    const v = localStorage.getItem(LANG_KEY)
+    if (v === "en" || v === "ru") return v
+  } catch {
+    // localStorage недоступен – используем значение по умолчанию
+  }
+  return "ru"
+}
+
+const [lang, setLang] = createSignal<Lang>(readLang())
+
+function setLangPersist(v: Lang) {
+  setLang(v)
+  try {
+    localStorage.setItem(LANG_KEY, v)
+  } catch {
+    // игнорируем – язык действует до перезагрузки
+  }
+}
+
+const STRINGS = {
+  ru: {
+    updateModels: "Обновить модели",
+    updateModelsTitle: "Перечитать список моделей с teamorouter.com",
+    refresh: "Обновить",
+    refreshTitle: "Обновить цены",
+    updateDone: (total: number, added: number) =>
+      `Моделей: ${total}. Добавлено новых: ${added}${added ? " (им присвоена базовая оценка качества)" : ""}.`,
+    snapshotLine: (t: string, n: number, f: number, c: number) =>
+      `Снапшот: ${t} · моделей: ${n} · на фронтьере: ${f} · с тарифами по контексту: ${c}`,
+    allProviders: "Все провайдеры",
+    searchPlaceholder: "Поиск модели…",
+    free: "Free-модели (цена ~0)",
+    tieredOnly: "Только с тарифами по контексту",
+    tieredOnlyTitle: "Показать только модели с тарифами по длине контекста",
+    legendFrontier: "фронтьер",
+    legendTier: "тариф по контексту (цены свыше порога умножаются)",
+    legendFree: "free",
+    error: "Ошибка: ",
+    retry: "Повторить",
+    aria: "Pareto frontier: качество по вертикали, цена по горизонтали",
+    qualityAxis: "Качество",
+    priceAxis: "Цена $ за 1M токенов (вход + выход, лог. шкала)",
+    context: "контекст",
+    qualityCol: "Качество:",
+    priceCol: "цена:",
+    valueCol: "Value:",
+    discountCol: "скидка:",
+    tierLine: "Тарифы по контексту: ",
+    wholeContext: "весь контекст",
+    per1M: "за 1M",
+    freePrice: "бесплатно",
+    clickHint: "нажмите для деталей",
+    cQuality: "Качество",
+    cInput: "Вход $/1M",
+    cOutput: "Выход $/1M",
+    cTotal: "Сумма $/1M",
+    cValue: "Цена/качество",
+    cDiscount: "Скидка",
+    cContext: "Контекст",
+    tierTitle: "Тарифы по длине контекста",
+    tierDesc: "Базовые цены действуют до порога; свыше него применяются множители.",
+    tierThreshold: "Порог:",
+    tierExample: (a: string, b: string) => `Пример: контекст 500K → in ${a} / out ${b} $/1M`,
+    frontierTop: (n: number) => `Топ на фронтьере (${n})`,
+    pts: "очков",
+    tierListTitle: (n: number) => `Тарифы по длине контекста (${n})`,
+    tierListEmpty: "Нет моделей с контекстными тарифами.",
+  },
+  en: {
+    updateModels: "Update models",
+    updateModelsTitle: "Re-read the model list from teamorouter.com",
+    refresh: "Refresh",
+    refreshTitle: "Refresh prices",
+    updateDone: (total: number, added: number) =>
+      `Models: ${total}. Newly added: ${added}${added ? " (base quality score assigned)" : ""}.`,
+    snapshotLine: (t: string, n: number, f: number, c: number) =>
+      `Snapshot: ${t} · models: ${n} · on frontier: ${f} · context-tiered: ${c}`,
+    allProviders: "All providers",
+    searchPlaceholder: "Search model…",
+    free: "Free models (price ≈ 0)",
+    tieredOnly: "Only context-tiered",
+    tieredOnlyTitle: "Show only models with context-tiered pricing",
+    legendFrontier: "frontier",
+    legendTier: "context tier (prices above the threshold are multiplied)",
+    legendFree: "free",
+    error: "Error: ",
+    retry: "Retry",
+    aria: "Pareto frontier: quality vertical, price horizontal",
+    qualityAxis: "Quality",
+    priceAxis: "Price $ per 1M tokens (input + output, log scale)",
+    context: "context",
+    qualityCol: "Quality:",
+    priceCol: "price:",
+    valueCol: "Value:",
+    discountCol: "discount:",
+    tierLine: "Context tiers: ",
+    wholeContext: "whole context",
+    per1M: "per 1M",
+    freePrice: "free",
+    clickHint: "click for details",
+    cQuality: "Quality",
+    cInput: "Input $/1M",
+    cOutput: "Output $/1M",
+    cTotal: "Total $/1M",
+    cValue: "Price/quality",
+    cDiscount: "Discount",
+    cContext: "Context",
+    tierTitle: "Context-tiered pricing",
+    tierDesc: "Base prices apply below the threshold; above it, multipliers are applied.",
+    tierThreshold: "Threshold:",
+    tierExample: (a: string, b: string) => `Example: 500K context → in ${a} / out ${b} $/1M`,
+    frontierTop: (n: number) => `Frontier top (${n})`,
+    pts: "pts",
+    tierListTitle: (n: number) => `Context-tiered pricing (${n})`,
+    tierListEmpty: "No context-tiered models.",
+  },
+} as const
+
+const L = () => STRINGS[lang()]
+
+// ---------------------------------------------------------------------------
 // Pareto frontier computation
 // ---------------------------------------------------------------------------
 
@@ -33,8 +162,30 @@ const fmtMul = (n: number) => `×${String(n).replace(/\.0+$/, "")}`
 const tierLabel = (m: ModelWire): string => {
   const t = m.tiers?.[0]
   if (!t) return ""
-  const th = t.thresholdTokens ? `>${fmtCtx(t.thresholdTokens)}` : "весь контекст"
+  const th = t.thresholdTokens ? `>${fmtCtx(t.thresholdTokens)}` : L().wholeContext
   return `${th}: in ${fmtMul(t.inputMultiplier)}, out ${fmtMul(t.outputMultiplier)}`
+}
+
+// Множители для примера с контекстом 500K (совпадает с карточкой модели).
+const tierMulIn = (m: ModelWire) => {
+  const t = m.tiers?.[0]
+  return t && (!t.thresholdTokens || 500_000 > t.thresholdTokens) ? t.inputMultiplier : 1
+}
+const tierMulOut = (m: ModelWire) => {
+  const t = m.tiers?.[0]
+  return t && (!t.thresholdTokens || 500_000 > t.thresholdTokens) ? t.outputMultiplier : 1
+}
+
+const tierExample = (m: ModelWire): string => {
+  const inV = m.input !== null ? fmt(m.input * tierMulIn(m)) : "—"
+  const outV = m.output !== null ? fmt(m.output * tierMulOut(m)) : "—"
+  return L().tierExample(inV, outV)
+}
+
+const pointTitle = (m: ModelWire): string => {
+  const l = L()
+  const price = (m.blended ?? 0) <= 0 ? l.freePrice : `${fmt(m.blended)} ${l.per1M}`
+  return `${m.name} · ${m.provider}\n${l.cQuality} ${m.quality}/100 · ${l.priceCol} ${price}\n${l.valueCol} ${m.value?.toFixed(1) ?? "—"} · ${l.discountCol} ${m.discount ?? "—"}%\n(${l.clickHint})`
 }
 
 // ---------------------------------------------------------------------------
@@ -54,7 +205,7 @@ interface ChartPoint {
 
 function Chart(props: { models: ModelWire[]; frontier: ModelWire[]; selectedID: string | null; onSelect(id: string): void }) {
   const [hover, setHover] = createSignal<{ m: ModelWire; x: number; y: number } | null>(null)
-  // На график попадают только токенные модели (ось X — $ за 1M токенов).
+  // На график попадают только токенные модели (ось X – $ за 1M токенов).
   const displayed = createMemo(() =>
     props.models.filter((m) => m.blended !== null && m.blended >= 0 && m.unit === "tokens" && m.quality > 0),
   )
@@ -96,7 +247,7 @@ function Chart(props: { models: ModelWire[]; frontier: ModelWire[]; selectedID: 
     for (const p of raw) {
       const key = `${p.x0.toFixed(0)}:${p.y0.toFixed(0)}`
       const arr = groups.get(key) ?? []
-      arr.push(p as never)
+      arr.push(p as ChartPoint)
       groups.set(key, arr)
     }
     const out: ChartPoint[] = []
@@ -162,7 +313,7 @@ function Chart(props: { models: ModelWire[]; frontier: ModelWire[]; selectedID: 
 
   return (
     <div style={{ position: "relative", width: "100%" }}>
-      <svg width="100%" viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Pareto frontier: качество по вертикали, цена по горизонтали">
+      <svg width="100%" viewBox={`0 0 ${W} ${H}`} role="img" aria-label={L().aria}>
       <Show when={scale()}>
         {(s) => (
           <g>
@@ -174,18 +325,20 @@ function Chart(props: { models: ModelWire[]; frontier: ModelWire[]; selectedID: 
                 </text>
               </g>
             ))}
-            <text x={PAD.l - 8} y={PAD.t - 6} text-anchor="end" fill="#8a8a95" font-size="11">Качество</text>
-            {priceTicks().map((t) => (
-              <g>
-                <line x1={s().px(t)} y1={H - PAD.b} x2={s().px(t)} y2={H - PAD.b + 4} stroke="#3a3a45" />
-                <text x={s().px(t)} y={H - PAD.b + 18} text-anchor="middle" fill="#8a8a95" font-size="10">{fmt(t)}</text>
-              </g>
-            ))}
+            <text x={PAD.l - 8} y={PAD.t - 6} text-anchor="end" fill="#8a8a95" font-size="11">{L().qualityAxis}</text>
+            <For each={priceTicks()}>
+              {(t) => (
+                <g>
+                  <line x1={s().px(t)} y1={H - PAD.b} x2={s().px(t)} y2={H - PAD.b + 4} stroke="#3a3a45" />
+                  <text x={s().px(t)} y={H - PAD.b + 18} text-anchor="middle" fill="#8a8a95" font-size="10">{fmt(t)}</text>
+                </g>
+              )}
+            </For>
             <Show when={hasFree()}>
               <text x={PAD.l} y={H - PAD.b + 18} text-anchor="middle" fill="#6b7280" font-size="10">Free</text>
             </Show>
             <text x={(PAD.l + W - PAD.r) / 2} y={H - 4} text-anchor="middle" fill="#8a8a95" font-size="11">
-              Цена $ за 1M токенов (вход + выход, лог. шкала)
+              {L().priceAxis}
             </text>
           </g>
         )}
@@ -211,7 +364,7 @@ function Chart(props: { models: ModelWire[]; frontier: ModelWire[]; selectedID: 
               }}
               style={{ cursor: "pointer" }}
             >
-              <title>{`${p.m.name} · ${p.m.provider}\nКачество ${p.m.quality}/100 · ${fmt(p.m.blended)} за 1M\nValue ${p.m.value?.toFixed(1) ?? "—"} · скидка ${p.m.discount ?? "—"}%\n(нажмите для деталей)`}</title>
+              <title>{pointTitle(p.m)}</title>
               <circle cx={p.x} cy={p.y} r={r() + 7} fill="transparent" style={{ "pointer-events": "all" }} />
               <circle cx={p.x} cy={p.y} r={r()} fill={color()} stroke={p.frontier ? "#0f172a" : "none"} stroke-width="1" style={{ "pointer-events": "none" }} />
               <Show when={p.m.tiered}>
@@ -266,11 +419,11 @@ function Chart(props: { models: ModelWire[]; frontier: ModelWire[]; selectedID: 
               }}
             >
               <div style={{ "font-weight": 600, color: tiered ? "#a78bfa" : "#22d3ee", "white-space": "normal", "word-break": "break-word" }}>{m.name}</div>
-              <div style={{ color: "#a1a1aa" }}>{m.provider} · контекст {m.context}</div>
-              <div>Качество: <b>{m.quality}</b>/100 · цена: <b>{(m.blended ?? 0) <= 0 ? "бесплатно" : fmt(m.blended)}</b>{(m.blended ?? 1) > 0 ? "/1M" : ""}</div>
-              <div>Value: <b>{m.value?.toFixed(1) ?? "—"}</b> · скидка: <b>{m.discount ?? "—"}%</b></div>
+              <div style={{ color: "#a1a1aa" }}>{m.provider} · {L().context} {m.context}</div>
+              <div>{L().qualityCol} <b>{m.quality}</b>/100 · {L().priceCol} <b>{(m.blended ?? 0) <= 0 ? L().freePrice : fmt(m.blended)}</b>{(m.blended ?? 1) > 0 ? "/1M" : ""}</div>
+              <div>{L().valueCol} <b>{m.value?.toFixed(1) ?? "—"}</b> · {L().discountCol} <b>{m.discount ?? "—"}%</b></div>
               <Show when={tiered}>
-                <div style={{ color: "#a78bfa", "margin-top": "2px" }}>Тарифы по контексту: {tierLabel(m)}</div>
+                <div style={{ color: "#a78bfa", "margin-top": "2px" }}>{L().tierLine}{tierLabel(m)}</div>
               </Show>
             </div>
           )
@@ -289,7 +442,7 @@ function ParetoPanel(props: { client: any }) {
   const [at, setAt] = createSignal<number | null>(null)
   const [loading, setLoading] = createSignal(true)
   const [updating, setUpdating] = createSignal(false)
-  const [updateMsg, setUpdateMsg] = createSignal<string | null>(null)
+  const [updateInfo, setUpdateInfo] = createSignal<{ total: number; added: number } | null>(null)
   const [error, setError] = createSignal<string | null>(null)
   const [selectedID, setSelectedID] = createSignal<string | null>(null)
   const [showFree, setShowFree] = createSignal(false)
@@ -311,6 +464,9 @@ function ParetoPanel(props: { client: any }) {
   const frontier = createMemo(() => paretoFrontier(visible()))
   const tieredCount = createMemo(() => models().filter((m) => m.tiered).length)
   const selected = createMemo(() => models().find((m) => m.modelID === selectedID()) ?? null)
+  // Аксессор для карточки: все обращения реактивны, поэтому карточка
+  // переключается при каждом клике (без Show-коллбэка, который замирает).
+  const m = () => selected() as ModelWire
 
   const load = async () => {
     setLoading(true)
@@ -343,10 +499,10 @@ function ParetoPanel(props: { client: any }) {
   const updateModels = async () => {
     setUpdating(true)
     setError(null)
-    setUpdateMsg(null)
+    setUpdateInfo(null)
     try {
       const result = await props.client.rpc(TeamoRpc).updateModels({})
-      setUpdateMsg(`Моделей: ${result.total}. Добавлено новых: ${result.added}${result.added ? " (им присвоена базовая оценка качества)" : ""}.`)
+      setUpdateInfo({ total: result.total as number, added: result.added as number })
       await load()
     } catch (e) {
       setError(String(e))
@@ -357,106 +513,121 @@ function ParetoPanel(props: { client: any }) {
 
   onMount(load)
 
-  const fmtTime = (t: number | null) => (t ? new Date(t).toLocaleString("ru-RU") : "—")
+  const fmtTime = (t: number | null) => (t ? new Date(t).toLocaleString(lang() === "ru" ? "ru-RU" : "en-US") : "—")
 
   return (
     <div style={{ padding: "12px", display: "flex", "flex-direction": "column", gap: "10px", "font-size": "13px" }}>
       <div style={{ display: "flex", "align-items": "center", gap: "6px", "flex-wrap": "wrap" }}>
         <strong style={{ "font-size": "14px" }}>TeamoRouter · Pareto frontier</strong>
-        <button onClick={() => void updateModels()} disabled={loading() || updating()} title="Перечитать список моделей с teamorouter.com">
-          {updating() ? "…" : "Обновить модели"}
+        <button onClick={() => void updateModels()} disabled={loading() || updating()} title={L().updateModelsTitle}>
+          {updating() ? "…" : L().updateModels}
         </button>
-        <button onClick={() => void refresh()} disabled={loading() || updating()} style={{ "margin-left": "auto" }} title="Обновить цены">
-          {loading() ? "…" : "Обновить"}
-        </button>
+        <div style={{ "margin-left": "auto", display: "flex", "align-items": "center", gap: "2px" }}>
+          <button onClick={() => void refresh()} disabled={loading() || updating()} title={L().refreshTitle}>
+            {loading() ? "…" : L().refresh}
+          </button>
+          <For each={["en", "ru"] as Lang[]}>
+            {(code) => (
+              <button
+                onClick={() => setLangPersist(code)}
+                title={code === "en" ? "English" : "Русский"}
+                style={{
+                  background: lang() === code ? "#22d3ee" : "transparent",
+                  color: lang() === code ? "#0b0b10" : "#8a8a95",
+                  border: "1px solid #3a3a45",
+                  "border-radius": "5px",
+                  cursor: "pointer",
+                  padding: "1px 6px",
+                  "font-size": "11px",
+                  "font-weight": "600",
+                }}
+              >
+                {code.toUpperCase()}
+              </button>
+            )}
+          </For>
+        </div>
       </div>
-      <Show when={updateMsg()}>
-        <div style={{ color: "#4ade80" }}>{updateMsg()}</div>
+      <Show when={updateInfo()}>
+        <div style={{ color: "#4ade80" }}>{L().updateDone(updateInfo()!.total, updateInfo()!.added)}</div>
       </Show>
       <div style={{ color: "#8a8a95" }}>
-        Снапшот: {fmtTime(at())} · моделей: {visible().length} · на фронтьере: {frontier().length} · с тарифами по контексту: {tieredCount()}
+        {L().snapshotLine(fmtTime(at()), visible().length, frontier().length, tieredCount())}
       </div>
       <div style={{ display: "flex", gap: "6px", "flex-wrap": "wrap", "align-items": "center" }}>
         <select
           value={provider()}
           onChange={(e) => setProvider(e.currentTarget.value)}
-          title="Фильтр по провайдеру"
+          title={L().allProviders}
           style={{ background: "#1e1e28", color: "#e4e4e7", border: "1px solid #3a3a45", "border-radius": "6px", padding: "3px 6px", "font-size": "12px" }}
         >
-          <option value="">Все провайдеры</option>
+          <option value="">{L().allProviders}</option>
           <For each={providers()}>{(p) => <option value={p}>{p}</option>}</For>
         </select>
         <input
           type="text"
           value={query()}
           onInput={(e) => setQuery(e.currentTarget.value)}
-          placeholder="Поиск модели…"
+          placeholder={L().searchPlaceholder}
           style={{ background: "#1e1e28", color: "#e4e4e7", border: "1px solid #3a3a45", "border-radius": "6px", padding: "3px 8px", "font-size": "12px", width: "140px" }}
         />
       </div>
       <div style={{ display: "flex", gap: "14px", "flex-wrap": "wrap" }}>
         <label style={{ display: "flex", "align-items": "center", gap: "6px" }}>
           <input type="checkbox" checked={showFree()} onChange={(e) => setShowFree(e.currentTarget.checked)} />
-          Free-модели (цена ~0)
+          {L().free}
         </label>
-        <label style={{ display: "flex", "align-items": "center", gap: "6px" }} title="Показать только модели с контекстными тарифами">
+        <label style={{ display: "flex", "align-items": "center", gap: "6px" }} title={L().tieredOnlyTitle}>
           <input type="checkbox" checked={tieredOnly()} onChange={(e) => setTieredOnly(e.currentTarget.checked)} />
-          Только с тарифами по контексту
+          {L().tieredOnly}
         </label>
       </div>
       <div style={{ color: "#8a8a95", "font-size": "12px" }}>
-        <span style={{ color: "#22d3ee" }}>●</span> фронтьер · <span style={{ color: "#a78bfa" }}>● ×N</span> тариф по контексту (цены свыше порога умножаются) · <span style={{ color: "#4b5563" }}>●</span> free
+        <span style={{ color: "#22d3ee" }}>●</span> {L().legendFrontier} · <span style={{ color: "#a78bfa" }}>● ×N</span> {L().legendTier} · <span style={{ color: "#4b5563" }}>●</span> {L().legendFree}
       </div>
       <Show when={error()}>
         <div style={{ display: "flex", "align-items": "center", gap: "8px" }}>
-          <span style={{ color: "#f87171" }}>Ошибка: {error()}</span>
-          <button onClick={() => void load()}>Повторить</button>
+          <span style={{ color: "#f87171" }}>{L().error}{error()}</span>
+          <button onClick={() => void load()}>{L().retry}</button>
         </div>
       </Show>
 
       <Chart models={visible()} frontier={frontier()} selectedID={selectedID()} onSelect={setSelectedID} />
 
       <Show when={selected()}>
-        {(sel) => {
-          const m = sel()
-          return (
-            <div style={{ border: `1px solid ${m.tiered ? "#a78bfa" : "#22d3ee"}`, "border-radius": "8px", padding: "10px", background: "#16161d" }}>
-              <strong>{m.name}</strong> <span style={{ color: "#8a8a95" }}>({m.provider})</span>
-              <div style={{ display: "grid", "grid-template-columns": "auto 1fr", gap: "2px 12px", "margin-top": "6px" }}>
-                <span style={{ color: "#8a8a95" }}>Качество</span><span>{m.quality} / 100</span>
-                <span style={{ color: "#8a8a95" }}>Вход $/1M</span><span>{fmt(m.input)}</span>
-                <span style={{ color: "#8a8a95" }}>Выход $/1M</span><span>{fmt(m.output)}</span>
-                <span style={{ color: "#8a8a95" }}>Сумма $/1M</span><span>{fmt(m.blended)}</span>
-                <span style={{ color: "#8a8a95" }}>Цена/качество</span><span>{m.value !== null ? m.value.toFixed(1) : "—"}</span>
-                <span style={{ color: "#8a8a95" }}>Скидка</span><span>{m.discount !== null ? `${m.discount}%` : "—"}</span>
-                <span style={{ color: "#8a8a95" }}>Контекст</span><span>{m.context}</span>
+        <div style={{ border: `1px solid ${m()!.tiered ? "#a78bfa" : "#22d3ee"}`, "border-radius": "8px", padding: "10px", background: "#16161d" }}>
+          <strong>{m()!.name}</strong> <span style={{ color: "#8a8a95" }}>({m()!.provider})</span>
+          <div style={{ display: "grid", "grid-template-columns": "auto 1fr", gap: "2px 12px", "margin-top": "6px" }}>
+            <span style={{ color: "#8a8a95" }}>{L().cQuality}</span><span>{m()!.quality} / 100</span>
+            <span style={{ color: "#8a8a95" }}>{L().cInput}</span><span>{fmt(m()!.input)}</span>
+            <span style={{ color: "#8a8a95" }}>{L().cOutput}</span><span>{fmt(m()!.output)}</span>
+            <span style={{ color: "#8a8a95" }}>{L().cTotal}</span><span>{fmt(m()!.blended)}</span>
+            <span style={{ color: "#8a8a95" }}>{L().cValue}</span><span>{m()!.value !== null ? m()!.value.toFixed(1) : "—"}</span>
+            <span style={{ color: "#8a8a95" }}>{L().cDiscount}</span><span>{m()!.discount !== null ? `${m()!.discount}%` : "—"}</span>
+            <span style={{ color: "#8a8a95" }}>{L().cContext}</span><span>{m()!.context}</span>
+          </div>
+          <Show when={m()!.tiered}>
+            <div style={{ "margin-top": "8px", padding: "7px 9px", background: "#1b1533", border: "1px solid #a78bfa", "border-radius": "6px", "font-size": "12px" }}>
+              <div style={{ color: "#a78bfa", "font-weight": "600", "margin-bottom": "3px" }}>{L().tierTitle}</div>
+              <div>{L().tierDesc}</div>
+              <div style={{ "margin-top": "2px" }}>
+                {L().tierThreshold} <b>{m()!.tiers?.[0]?.thresholdTokens ? `>${fmtCtx(m()!.tiers[0].thresholdTokens)}` : "—"}</b> · in <b>{fmtMul(m()!.tiers?.[0]?.inputMultiplier ?? 1)}</b> · out <b>{fmtMul(m()!.tiers?.[0]?.outputMultiplier ?? 1)}</b>
               </div>
-              <Show when={m.tiered}>
-                <div style={{ "margin-top": "8px", padding: "7px 9px", background: "#1b1533", border: "1px solid #a78bfa", "border-radius": "6px", "font-size": "12px" }}>
-                  <div style={{ color: "#a78bfa", "font-weight": 600, "margin-bottom": "3px" }}>Тарифы по длине контекста</div>
-                  <div>Базовые цены действуют до порога; свыше него применяются множители.</div>
-                  <div style={{ "margin-top": "2px" }}>
-                    Порог: <b>{m.tiers?.[0]?.thresholdTokens ? `>${fmtCtx(m.tiers[0].thresholdTokens)}` : "—"}</b> · вход <b>{fmtMul(m.tiers?.[0]?.inputMultiplier ?? 1)}</b> · выход <b>{fmtMul(m.tiers?.[0]?.outputMultiplier ?? 1)}</b>
-                  </div>
-                  <div style={{ "margin-top": "2px", color: "#a1a1aa" }}>
-                    Пример: контекст 500K → in {m.input !== null ? fmt(m.input * (m.tiers?.[0] && (!m.tiers[0].thresholdTokens || 500_000 > m.tiers[0].thresholdTokens) ? m.tiers[0].inputMultiplier : 1)) : "—"} / out {m.output !== null ? fmt(m.output * (m.tiers?.[0] && (!m.tiers[0].thresholdTokens || 500_000 > m.tiers[0].thresholdTokens) ? m.tiers[0].outputMultiplier : 1)) : "—"} $/1M
-                  </div>
-                </div>
-              </Show>
+              <div style={{ "margin-top": "2px", color: "#a1a1aa" }}>{tierExample(m()!)}</div>
             </div>
-          )
-        }}
+          </Show>
+        </div>
       </Show>
 
       <details style={{ "margin-top": "4px" }}>
-        <summary style={{ cursor: "pointer" }}>Топ на фронтьере ({frontier().length})</summary>
+        <summary style={{ cursor: "pointer" }}>{L().frontierTop(frontier().length)}</summary>
         <ol style={{ "padding-left": "20px", "margin-top": "6px", display: "flex", "flex-direction": "column", gap: "3px" }}>
           <For each={[...frontier()].sort((a, b) => (a.blended ?? 0) - (b.blended ?? 0))}>
-            {(m) => (
+            {(fm) => (
               <li>
-                <span style={{ cursor: "pointer" }} onClick={() => setSelectedID(m.modelID)}>
-                  {m.name} — {m.quality} очков · {fmt(m.blended)} за 1M
-                  <Show when={m.tiered}> <span style={{ color: "#a78bfa" }}>· {tierLabel(m)}</span></Show>
+                <span style={{ cursor: "pointer" }} onClick={() => setSelectedID(fm.modelID)}>
+                  {fm.name} – {fm.quality} {L().pts} · {fmt(fm.blended)} {L().per1M}
+                  <Show when={fm.tiered}> <span style={{ color: "#a78bfa" }}>· {tierLabel(fm)}</span></Show>
                 </span>
               </li>
             )}
@@ -465,18 +636,18 @@ function ParetoPanel(props: { client: any }) {
       </details>
 
       <details style={{ "margin-top": "2px" }}>
-        <summary style={{ cursor: "pointer" }}>Тарифы по длине контекста ({tieredCount()})</summary>
+        <summary style={{ cursor: "pointer" }}>{L().tierListTitle(tieredCount())}</summary>
         <div style={{ "margin-top": "6px", display: "flex", "flex-direction": "column", gap: "4px", "font-size": "12px" }}>
           <Show when={tieredCount() === 0}>
-            <span style={{ color: "#8a8a95" }}>Нет моделей с контекстными тарифами.</span>
+            <span style={{ color: "#8a8a95" }}>{L().tierListEmpty}</span>
           </Show>
-          <For each={models().filter((m) => m.tiered).sort((a, b) => (a.blended ?? Infinity) - (b.blended ?? Infinity))}>
-            {(m) => (
+          <For each={models().filter((mm) => mm.tiered).sort((a, b) => (a.blended ?? Infinity) - (b.blended ?? Infinity))}>
+            {(tm) => (
               <div style={{ display: "flex", gap: "6px", "flex-wrap": "wrap", "align-items": "baseline" }}>
-                <span style={{ cursor: "pointer", color: selectedID() === m.modelID ? "#f59e0b" : "#e4e4e7" }} onClick={() => setSelectedID(m.modelID)}>
-                  <b>{m.name}</b>
+                <span style={{ cursor: "pointer", color: selectedID() === tm.modelID ? "#f59e0b" : "#e4e4e7" }} onClick={() => setSelectedID(tm.modelID)}>
+                  <b>{tm.name}</b>
                 </span>
-                <span style={{ color: "#8a8a95" }}>{fmt(m.input)} / {fmt(m.output)} $/1M · {tierLabel(m)}</span>
+                <span style={{ color: "#8a8a95" }}>{fmt(tm.input)} / {fmt(tm.output)} $/1M · {tierLabel(tm)}</span>
               </div>
             )}
           </For>
@@ -518,7 +689,7 @@ export default Plugin.define({
         title: "Pareto frontier",
         icon: "server",
         order: 40,
-        description: "Цена/качество моделей TeamoRouter",
+        description: "TeamoRouter price/quality",
         keybind: `${ctx.id}.open-pareto`,
         opened: !!session && ctx.layout.state(`${ctx.id}:pareto`, session) !== "closed",
         run: () => {
@@ -529,7 +700,7 @@ export default Plugin.define({
 
     ctx.add(Command, () => ({
       id: "open-pareto",
-      title: "Pareto frontier — цена/качество моделей",
+      title: "Pareto frontier – TeamoRouter price/quality",
       keywords: "teamo teamorouter price quality pareto tiered context",
       section: "model",
       slash: { name: "pareto" },
@@ -547,7 +718,7 @@ export default Plugin.define({
         <button
           type="button"
           onClick={() => ctx.layout.open(`${ctx.id}:pareto`, input.session)}
-          title="Pareto frontier — цена/качество моделей TeamoRouter"
+          title="Pareto frontier – TeamoRouter price/quality"
           style={{
             background: "transparent",
             border: "1px solid #3a3a45",
