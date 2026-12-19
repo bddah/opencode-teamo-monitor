@@ -43,8 +43,10 @@ const STRINGS = {
     allProviders: "Все провайдеры",
     searchPlaceholder: "Поиск модели…",
     free: "Free-модели (цена ~0)",
-    tieredOnly: "Только с тарифами по контексту",
-    tieredOnlyTitle: "Показать только модели с тарифами по длине контекста",
+    textOnly: "Только текстовые (LLM)",
+    textOnlyTitle: "Скрыть image/video-модели – оставить только модели с токеновой тарификацией",
+    tieredOnly: "С надбавкой за длинный контекст",
+    tieredOnlyTitle: "Модели, у которых цены входа/выхода свыше порога контекста умножаются (например ×2 свыше 272K токенов)",
     legendFrontier: "фронтьер",
     legendTier: "тариф по контексту (цены свыше порога умножаются)",
     legendFree: "free",
@@ -91,8 +93,10 @@ const STRINGS = {
     allProviders: "All providers",
     searchPlaceholder: "Search model…",
     free: "Free models (price ≈ 0)",
-    tieredOnly: "Only context-tiered",
-    tieredOnlyTitle: "Show only models with context-tiered pricing",
+    textOnly: "Text-only (LLM)",
+    textOnlyTitle: "Hide image/video models – keep token-priced models only",
+    tieredOnly: "Long-context surcharge",
+    tieredOnlyTitle: "Models whose input/output prices are multiplied above a context threshold (e.g. ×2 above 272K tokens)",
     legendFrontier: "frontier",
     legendTier: "context tier (prices above the threshold are multiplied)",
     legendFree: "free",
@@ -446,16 +450,28 @@ function ParetoPanel(props: { client: any }) {
   const [error, setError] = createSignal<string | null>(null)
   const [selectedID, setSelectedID] = createSignal<string | null>(null)
   const [showFree, setShowFree] = createSignal(false)
+  const [textOnly, setTextOnly] = createSignal(true)
   const [tieredOnly, setTieredOnly] = createSignal(false)
   const [provider, setProvider] = createSignal("")
   const [query, setQuery] = createSignal("")
 
-  const providers = createMemo(() => [...new Set(models().map((m) => m.provider))].sort())
+  const providers = createMemo(() =>
+    [...new Set(models().filter((m) => !textOnly() || isTextModel(m)).map((m) => m.provider))].sort(),
+  )
+
+  // Не-токенные модели (image/video/task) определяем по unit и по имени.
+  const isTextModel = (m: ModelWire): boolean => {
+    if (m.unit && m.unit !== "tokens") return false
+    const n = m.name.toLowerCase()
+    if (/\bimage|imagine|video|upscale|seedream|nano-banana|flux|imagen/.test(n)) return false
+    return true
+  }
 
   const visible = createMemo(() => {
     let list = models()
     if (!showFree()) list = list.filter((m) => !((m.blended ?? 1) < 0.01))
     if (tieredOnly()) list = list.filter((m) => m.tiered)
+    if (textOnly()) list = list.filter(isTextModel)
     if (provider()) list = list.filter((m) => m.provider === provider())
     const q = query().trim().toLowerCase()
     if (q) list = list.filter((m) => m.name.toLowerCase().includes(q))
@@ -576,6 +592,10 @@ function ParetoPanel(props: { client: any }) {
         <label style={{ display: "flex", "align-items": "center", gap: "6px" }}>
           <input type="checkbox" checked={showFree()} onChange={(e) => setShowFree(e.currentTarget.checked)} />
           {L().free}
+        </label>
+        <label style={{ display: "flex", "align-items": "center", gap: "6px" }} title={L().textOnlyTitle}>
+          <input type="checkbox" checked={textOnly()} onChange={(e) => setTextOnly(e.currentTarget.checked)} />
+          {L().textOnly}
         </label>
         <label style={{ display: "flex", "align-items": "center", gap: "6px" }} title={L().tieredOnlyTitle}>
           <input type="checkbox" checked={tieredOnly()} onChange={(e) => setTieredOnly(e.currentTarget.checked)} />
