@@ -1,41 +1,43 @@
 # opencode-teamo-monitor
 
-Плагины OpenCode V2 для мониторинга цен [TeamoRouter](https://teamorouter.com/#pricing) и отображения моделей с лучшим соотношением **цена / качество** через **Pareto frontier** в OpenCode Desktop.
+**English** | [Русский](README.ru.md)
 
-## Возможности
+OpenCode V2 plugins for monitoring [TeamoRouter](https://teamorouter.com/#pricing) pricing and showing the best **price / quality** models via a **Pareto frontier** panel in OpenCode Desktop.
 
-- **Фоновый мониторинг**: раз в час забирает прайс с `teamorouter.com/models`, хранит историю снапшотов, фиксирует изменения цен (>5%), новых и исчезнувших моделей.
-- **Тарифы по длине контекста**: плагин читает структурные данные модели (встроенный flight-JSON страницы), включая порог токенов и множители входа/выхода свыше порога (например, GPT 6.3 Astra: >272K – in ×2, out ×1.5). Изменения тарифов фиксируются отдельно, цены можно пересчитать для любой длины контекста.
-- **Инструменты агента** (namespace `teamo`): `best_value`, `prices`, `tiered`, `changes`, `status`.
-- **GUI-панель Pareto frontier** в Desktop: ось X – цена $/1M (лог. шкала), ось Y – качество (0–100), голубая линия – недоминируемые модели. При наведении на любую точку – полное название и метрики, по клику – карточка деталей с тарифами по контексту.
-- **Кнопки**: «Обновить модели» (синхронизация списка с сайтом + добавление новых моделей в карту качества) и «Обновить» (обновление цен).
-- **RPC-мост** между server- и GUI-частью (`snapshot` / `refresh` / `updateModels` / `tieredPricing`).
+## Features
 
-## Структура
+- **Background monitoring**: fetches the price list from `teamorouter.com/models` every hour, keeps a snapshot history and records price changes (>5%), new and removed models.
+- **Context-tiered pricing**: the site marks models whose input/output prices are multiplied above a context-length threshold (e.g. GPT 6.3 Astra: base $1.28/$6.4 per 1M, above 272K tokens ×2 / ×1.5). The plugin parses tier data from the structured JSON embedded in the page (HTML table as fallback), records tier changes as separate events and can recompute prices for any context length.
+- **Agent tools** (`teamo` namespace): `best_value`, `prices`, `tiered`, `changes`, `status`.
+- **Pareto frontier GUI panel** in Desktop: X axis – price $/1M (log scale), Y axis – quality (0–100), the cyan line marks non-dominated models. Hovering any point shows the full model name and metrics; clicking opens a detail card that includes tier pricing.
+- **Buttons**: "Update models" (re-syncs the model list from the site + adds new models to the quality map) and "Refresh" (price update).
+- **RPC bridge** between the server and GUI parts (`snapshot` / `refresh` / `updateModels` / `tieredPricing`).
+
+## Structure
 
 ```
-teamo-monitor/    – server-часть: мониторинг, инструменты, RPC, карта качества
+teamo-monitor/    – server part: monitoring, tools, RPC, quality map
   index.ts
   rpc.ts
   quality.json
   package.json
-teamo-pareto/     – GUI-часть: панель Pareto frontier (Solid + SVG)
-  gui-experimental.tsx   – исходник
-  gui-experimental.cjs   – собранный бандл (готов к использованию)
+teamo-pareto/     – GUI part: Pareto frontier panel (Solid + SVG)
+  gui-experimental.tsx   – source
+  gui-experimental.cjs   – built bundle (ready to use)
   rpc.ts
   vite.config.ts
   package.json
 ```
 
-## Установка
+## Installation
 
-1. Склонировать в глобальную папку плагинов OpenCode:
+1. Clone into the global OpenCode plugins folder:
 
 ```sh
 git clone <this-repo> ~/.config/opencode/plugins/opencode-teamo-monitor
 ```
 
-2. Добавить в `~/.config/opencode/opencode.jsonc`:
+2. Add to `~/.config/opencode/opencode.jsonc`:
 
 ```jsonc
 {
@@ -57,36 +59,36 @@ git clone <this-repo> ~/.config/opencode/plugins/opencode-teamo-monitor
 }
 ```
 
-3. Перезапустить OpenCode Desktop (GUI подхватывается при старте приложения).
+3. Restart OpenCode Desktop (the GUI part is picked up at app startup).
 
-**Важно**: GUI вынесен в отдельный плагин (`teamo-pareto`) с единственным `exports["./gui-experimental"]`. Это необходимо – в гибридном плагине (server + GUI) OpenCode не находит GUI-часть.
+**Important**: the GUI lives in a separate plugin (`teamo-pareto`) with a single `exports["./gui-experimental"]` entry. This is required – OpenCode does not find the GUI part of a hybrid (server + GUI) plugin.
 
-## Метрика «цена/качество»
+## Price/quality metric
 
-- Цены берутся из структурного JSON, встроенного в страницу `teamorouter.com/models` (fallback – HTML-таблица).
-- Качество (0–100) – из редактируемой карты `teamo-monitor/quality.json` (seed; основан на arena.ai/leaderboard/agent и категориях моделей). Неизвестные модели получают `fallback`-оценку. Правки файла подхватываются без перезапуска (кэш по mtime).
-- `value = quality / (input + outputWeight * output)` в USD за 1M токенов. Free-модели (цена ~0) по умолчанию исключаются из топа.
-- Точка на Pareto frontier – модель, которую не доминирует никакая другая (нет модели с качеством ≥ и ценой ≤ одновременно).
+- Prices come from the structured JSON embedded in the `teamorouter.com/models` page (fallback: the server-rendered HTML table).
+- Quality (0–100) comes from the editable `teamo-monitor/quality.json` map (seed values based on arena.ai/leaderboard/agent and model categories). Unknown models get the `fallback` score. Edits are picked up without a restart (mtime-based cache).
+- `value = quality / (input + outputWeight * output)` in USD per 1M tokens. Free models (price ≈ 0) are excluded from the top list by default.
+- A point on the Pareto frontier is a model that is not dominated by any other (no model has both quality ≥ and price ≤).
 
-## Тарифы по длине контекста
+## Context-tiered pricing
 
-Часть моделей TeamoRouter использует ступенчатые тарифы: базовые цены действуют до порога контекста, свыше него применяются множители.
+Some TeamoRouter models use stepped pricing: base prices apply below a token threshold, above it the input and output prices are multiplied.
 
-- Список моделей с такими тарифами: инструмент `teamo.tiered`, опционально с пересчётом под вашу длину контекста (`contextTokens`).
-- `teamo.best_value` и `teamo.prices` показывают колонку «Тарифы по контексту»; `best_value` умеет пересчитывать топ под заданный контекст.
-- Фоновый мониторинг фиксирует изменения тарифов (появление, исчезновение, смена порога/множителей) как отдельные события в `teamo.changes` и `report.md`.
-- В GUI: фиолетовые точки с меткой `×N`, чекбокс «Только с тарифами по контексту» и список тарифов под графиком.
+- List of tiered models: the `teamo.tiered` tool, optionally recomputed for your context length (`contextTokens`).
+- `teamo.best_value` and `teamo.prices` include a "Context tiers" column; `best_value` can recompute the whole top list for a given context.
+- Background monitoring records tier changes (added / removed / threshold or multipliers changed) as separate events in `teamo.changes` and `report.md`.
+- In the GUI: purple points labeled `×N`, a "Only context-tiered" checkbox and a tier list under the chart.
 
-> arena.ai/lmarena.ai закрыты Cloudflare (403), поэтому оценки качества хранятся локально в `quality.json` и редактируются вручную.
+> arena.ai / lmarena.ai are behind Cloudflare (403), so quality scores are stored locally in `quality.json` and maintained manually.
 
-## Сборка GUI после изменений
+## Building the GUI after changes
 
 ```sh
 cd teamo-pareto
 npm install
-npx vite build   # пересобирает gui-experimental.cjs
+npx vite build   # rebuilds gui-experimental.cjs
 ```
 
-## Лицензия
+## License
 
 MIT
