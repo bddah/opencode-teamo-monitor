@@ -1,4 +1,4 @@
-import { For, createMemo, createSignal, onMount, Show } from "solid-js"
+import { For, createEffect, createMemo, createSignal, onMount, Show } from "solid-js"
 import { Command, MenuItem, Panel, Plugin, Slot, type PanelTab } from "@opencode/plugin/gui"
 import { TeamoRpc, type ModelWire, type QualitySource } from "./rpc"
 
@@ -288,6 +288,22 @@ const CSS = `
   padding: 10px;
   background: #16161d;
   box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.03), 0 8px 24px rgba(0, 0, 0, 0.35);
+  scroll-margin: 8px;
+}
+.tp-root {
+  box-sizing: border-box;
+  flex: 1 1 auto;
+  height: 100%;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+.tp-chart {
+  padding: 6px 6px 2px;
+  border-radius: 12px;
+  background: #16161d;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.07), 0 1px 2px rgba(0, 0, 0, 0.3);
 }
 .tp-tier-box {
   margin-top: 10px;
@@ -559,14 +575,25 @@ function Chart(props: { models: ModelWire[]; frontier: ModelWire[]; selectedID: 
   })
 
   return (
-    <div style={{ position: "relative", width: "100%" }}>
-      <svg width="100%" viewBox={`0 0 ${W} ${H}`} role="img" aria-label={L().aria}>
-        <Show when={scale()}>
-          {(s) => (
-            <g>
-              {[0, 25, 50, 75, 100].map((q) => (
-                <g>
-                  <line x1={PAD.l} y1={s().py(q)} x2={W - PAD.r} y2={s().py(q)} stroke="#3a3a45" stroke-width="0.5" />
+    <div class="tp-chart">
+      <div style={{ position: "relative", width: "100%" }}>
+        <svg width="100%" viewBox={`0 0 ${W} ${H}`} role="img" aria-label={L().aria}>
+          <Show when={scale()}>
+            {(s) => (
+              <g>
+                <rect
+                  x={PAD.l}
+                  y={PAD.t}
+                  width={W - PAD.l - PAD.r}
+                  height={H - PAD.t - PAD.b}
+                  rx="6"
+                  fill="#0f0f16"
+                  stroke="rgba(255, 255, 255, 0.08)"
+                  stroke-width="1"
+                />
+                {[0, 25, 50, 75, 100].map((q) => (
+                  <g>
+                    <line x1={PAD.l} y1={s().py(q)} x2={W - PAD.r} y2={s().py(q)} stroke="#30303c" stroke-width="0.5" />
                   <text x={PAD.l - 8} y={s().py(q) + 4} text-anchor="end" fill="#8a8a95" font-size="11">
                     {q}
                   </text>
@@ -745,6 +772,7 @@ function Chart(props: { models: ModelWire[]; frontier: ModelWire[]; selectedID: 
           )
         }}
       </Show>
+      </div>
     </div>
   )
 }
@@ -846,10 +874,18 @@ function ParetoPanel(props: { client: any }) {
 
   onMount(load)
 
+  let cardRef: HTMLElement | undefined
+  createEffect(() => {
+    if (selectedID()) cardRef?.scrollIntoView({ block: "nearest", behavior: "smooth" })
+  })
+
   const fmtTime = (t: number | null) => (t ? new Date(t).toLocaleString(lang() === "ru" ? "ru-RU" : "en-US") : "—")
 
   return (
-    <div style={{ padding: "12px", display: "flex", "flex-direction": "column", gap: "10px", "font-size": "13px" }}>
+    <div
+      class="tp-root"
+      style={{ padding: "12px", display: "flex", "flex-direction": "column", gap: "10px", "font-size": "13px" }}
+    >
       <style>{CSS}</style>
 
       <div style={{ display: "flex", "align-items": "center", gap: "6px", "flex-wrap": "wrap", "row-gap": "8px" }}>
@@ -982,7 +1018,7 @@ function ParetoPanel(props: { client: any }) {
       <Chart models={visible()} frontier={frontier()} selectedID={selectedID()} onSelect={setSelectedID} />
 
       <Show when={selected()}>
-        <section class="tp-card" style={{ "border-color": m().tiered ? "#a78bfa" : "#22d3ee" }}>
+        <section ref={cardRef} class="tp-card" style={{ "border-color": m().tiered ? "#a78bfa" : "#22d3ee" }}>
           <div style={{ display: "flex", "align-items": "flex-start", gap: "8px" }}>
             <div style={{ flex: "1 1 auto", "min-width": "0" }}>
               <div style={{ "font-weight": 600, "font-size": "14px", "overflow-wrap": "anywhere" }}>{m().name}</div>
