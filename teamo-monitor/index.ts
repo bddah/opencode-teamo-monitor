@@ -118,6 +118,31 @@ function normalizeProvider(raw: unknown): string {
   return s && s !== "-" && s !== "—" ? s.toLowerCase() : "-"
 }
 
+// В структурном JSON сайта у части моделей китайские суффиксы
+// (福利版 = бесплатная/льготная версия, 正式版 = стабильный релиз).
+// В HTML-таблице те же модели подписаны по-английски, поэтому чистим имя.
+const NAME_SUFFIX_MAP: Array<[RegExp, string]> = [
+  [/福利版\s*$/u, " Free"],
+  [/正式版\s*$/u, ""],
+]
+const INVISIBLE_RE = /[\u200b-\u200f\u2060\ufeff]/g
+const CJK_TEST_RE = /[\u3400-\u9fff\uf900-\ufaff]/
+const CJK_STRIP_RE = /[\u3000-\u303f\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]/g
+
+function cleanModelName(raw: string): string {
+  const original = raw.replace(INVISIBLE_RE, "").trim()
+  let s = original
+  for (const [re, to] of NAME_SUFFIX_MAP) {
+    if (re.test(s)) {
+      const suffix = to.trim()
+      if (suffix && new RegExp(`\\b${suffix}$`, "i").test(s.replace(re, ""))) continue
+      s = s.replace(re, to)
+    }
+  }
+  if (CJK_TEST_RE.test(s)) s = s.replace(CJK_STRIP_RE, "")
+  return s.replace(/\s+/g, " ").trim() || original
+}
+
 const NON_TEXT_MODEL_RE =
   /image|imagine|upscale|video|seedream|nano[\s_-]?banana|flux|imagen|dall-?e|midjourney|\bmj\b|^jev\b|sora|\bveo\b|kling|runway/i
 
@@ -193,7 +218,8 @@ function parseFlightJSON(html: string, outputWeight: number): Price[] {
   return out
 }
 
-function makePrice(j: FlightModel, id: string, name: string, outputWeight: number): Price {
+function makePrice(j: FlightModel, id: string, rawName: string, outputWeight: number): Price {
+  const name = cleanModelName(rawName)
   const { fallback, scores } = loadQuality()
   const quality = scores[id] ?? scores[name] ?? scores[name.toLowerCase()] ?? fallback
   const input = j.cost?.input ?? null
@@ -250,7 +276,7 @@ function parseTableRows(html: string, outputWeight: number): Price[] {
     const hrefMatch = [...row.matchAll(hrefRe)][0]
     if (!hrefMatch) continue
     const modelID = hrefMatch[1]
-    const name = hrefMatch[2].trim()
+    const name = cleanModelName(hrefMatch[2])
 
     const discountM = row.match(discountRe)
     const providerM = row.match(providerRe)
@@ -576,7 +602,7 @@ export default Plugin.define({
     function toWire(p: Price): ModelWire {
       return {
         modelID: p.modelID,
-        name: p.name,
+        name: cleanModelName(p.name),
         provider: normalizeProvider(p.provider),
         quality: p.quality,
         input: p.input,
