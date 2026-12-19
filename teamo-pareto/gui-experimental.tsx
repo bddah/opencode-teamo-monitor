@@ -23,6 +23,20 @@ function paretoFrontier(models: ModelWire[]): ModelWire[] {
 
 const fmt = (v: number | null) => (v === null ? "—" : v >= 1 ? `$${v}` : `$${v.toFixed(v < 0.01 ? 4 : 2)}`)
 
+const fmtCtx = (tokens: number | null) => {
+  if (!tokens) return "—"
+  return tokens >= 1_000_000 ? `${Number((tokens / 1_000_000).toFixed(1))}M` : `${Math.round(tokens / 1000)}K`
+}
+
+const fmtMul = (n: number) => `×${String(n).replace(/\.0+$/, "")}`
+
+const tierLabel = (m: ModelWire): string => {
+  const t = m.tiers?.[0]
+  if (!t) return ""
+  const th = t.thresholdTokens ? `>${fmtCtx(t.thresholdTokens)}` : "весь контекст"
+  return `${th}: in ${fmtMul(t.inputMultiplier)}, out ${fmtMul(t.outputMultiplier)}`
+}
+
 // ---------------------------------------------------------------------------
 // Chart
 // ---------------------------------------------------------------------------
@@ -40,7 +54,10 @@ interface ChartPoint {
 
 function Chart(props: { models: ModelWire[]; frontier: ModelWire[]; selectedID: string | null; onSelect(id: string): void }) {
   const [hover, setHover] = createSignal<{ m: ModelWire; x: number; y: number } | null>(null)
-  const displayed = createMemo(() => props.models.filter((m) => m.blended !== null && m.blended > 0 && m.quality > 0))
+  // На график попадают только токенные модели (ось X — $ за 1M токенов).
+  const displayed = createMemo(() =>
+    props.models.filter((m) => m.blended !== null && m.blended >= 0 && m.unit === "tokens" && m.quality > 0),
+  )
   const frontierIDs = createMemo(() => new Set(props.frontier.map((m) => m.modelID)))
 
   const scale = createMemo(() => {
@@ -57,7 +74,11 @@ function Chart(props: { models: ModelWire[]; frontier: ModelWire[]; selectedID: 
     return {
       qMin,
       qMax,
-      px: (price: number) => PAD.l + ((Math.log10(price) - logMin) / span) * (W - PAD.l - PAD.r),
+      logMin,
+      logMax,
+      // Free-модели (цена ~0) рисуются в крайней левой позиции.
+      px: (price: number) =>
+        price > 0 ? PAD.l + ((Math.log10(price) - logMin) / span) * (W - PAD.l - PAD.r) : PAD.l,
       py: (quality: number) => H - PAD.b - ((quality - qMin) / (qMax - qMin)) * (H - PAD.t - PAD.b),
     }
   })
@@ -65,12 +86,29 @@ function Chart(props: { models: ModelWire[]; frontier: ModelWire[]; selectedID: 
   const points = createMemo<ChartPoint[]>(() => {
     const s = scale()
     if (!s) return []
-    return displayed().map((m) => ({
-      m,
-      x: s.px(m.blended ?? 0),
-      y: s.py(m.quality),
-      frontier: frontierIDs().has(m.modelID),
-    }))
+    // Разводим совпадающие координаты, чтобы точки не лежали друг на друге.
+    const groups = new Map<string, ChartPoint[]>()
+    const raw = displayed().map((m) => {
+      const x = s.px(m.blended ?? 0)
+      const y = s.py(m.quality)
+      return { m, x0: x, y0: y, frontier: frontierIDs().has(m.modelID) }
+    })
+    for (const p of raw) {
+      const key = `${p.x0.toFixed(0)}:${p.y0.toFixed(0)}`
+      const arr = groups.get(key) ?? []
+      arr.push(p as never)
+      groups.set(key, arr)
+    }
+    const out: ChartPoint[] = []
+    for (const arr of groups.values()) {
+      const n = arr.length
+      arr.forEach((p, i) => {
+        const dx = n > 1 ? (i - (n - 1) / 2) * 4 : 0
+        const dy = n > 1 ? (i % 2 === 0 ? -3 : 3) : 0
+        out.push({ m: p.m, x: p.x0 + dx, y: p.y0 + dy, frontier: p.frontier })
+      })
+    }
+    return out
   })
 
   const frontierPath = createMemo(() => {
@@ -97,6 +135,31 @@ function Chart(props: { models: ModelWire[]; frontier: ModelWire[]; selectedID: 
     return ticks
   })
 
+  const hasFree = createMemo(() => displayed().some((m) => (m.blended ?? 1) <= 0))
+
+  // Подписи фронтьера: без наложений и с выравниванием у правого края.
+  const frontierLabels = createMemo(() => {
+    const s = scale()
+    if (!s) return []
+    const f = [...props.frontier]
+      .filter((m) => m.blended !== null)
+      .sort((a, b) => (a.blended ?? 0) - (b.blended ?? 0))
+    const out: Array<{ m: ModelWire; x: number; y: number; anchor: "start" | "end" }> = []
+    let lastY = -Infinity
+    for (const m of f) {
+      const x = s.px(m.blended ?? 0)
+      const y = s.py(m.quality)
+      const anchor = x > W - 170 ? "end" : "start"
+      const lx = anchor === "end" ? x - 8 : x + 8
+      let ly = y - 7
+      if (ly - lastY < 12) ly = lastY + 12
+      if (ly > H - PAD.b - 4) continue
+      lastY = ly
+      out.push({ m, x: lx, y: ly, anchor })
+    }
+    return out
+  })
+
   return (
     <div style={{ position: "relative", width: "100%" }}>
       <svg width="100%" viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Pareto frontier: качество по вертикали, цена по горизонтали">
@@ -118,6 +181,9 @@ function Chart(props: { models: ModelWire[]; frontier: ModelWire[]; selectedID: 
                 <text x={s().px(t)} y={H - PAD.b + 18} text-anchor="middle" fill="#8a8a95" font-size="10">{fmt(t)}</text>
               </g>
             ))}
+            <Show when={hasFree()}>
+              <text x={PAD.l} y={H - PAD.b + 18} text-anchor="middle" fill="#6b7280" font-size="10">Free</text>
+            </Show>
             <text x={(PAD.l + W - PAD.r) / 2} y={H - 4} text-anchor="middle" fill="#8a8a95" font-size="11">
               Цена $ за 1M токенов (вход + выход, лог. шкала)
             </text>
@@ -131,10 +197,11 @@ function Chart(props: { models: ModelWire[]; frontier: ModelWire[]; selectedID: 
 
       <For each={points()}>
         {(p) => {
-          const selected = props.selectedID === p.m.modelID
-          const color = selected ? "#f59e0b" : p.frontier ? "#22d3ee" : p.m.blended !== null && p.m.blended < 0.01 ? "#55555f" : "#71717a"
-          const r = selected ? 7 : p.frontier ? 5 : 4
-          // Нативные слушатели: делегированные Solid-события на SVG ненадёжны.
+          // Реактивный аксессор: цвет и радиус обновляются при смене selectedID.
+          const selected = () => props.selectedID === p.m.modelID
+          const color = () =>
+            selected() ? "#f59e0b" : p.frontier ? "#22d3ee" : (p.m.blended ?? 1) <= 0 ? "#4b5563" : p.m.tiered ? "#a78bfa" : "#71717a"
+          const r = () => (selected() ? 7 : p.frontier ? 5 : 4)
           return (
             <g
               ref={(el) => {
@@ -145,41 +212,50 @@ function Chart(props: { models: ModelWire[]; frontier: ModelWire[]; selectedID: 
               style={{ cursor: "pointer" }}
             >
               <title>{`${p.m.name} · ${p.m.provider}\nКачество ${p.m.quality}/100 · ${fmt(p.m.blended)} за 1M\nValue ${p.m.value?.toFixed(1) ?? "—"} · скидка ${p.m.discount ?? "—"}%\n(нажмите для деталей)`}</title>
-              <circle cx={p.x} cy={p.y} r={r + 7} fill="transparent" style={{ "pointer-events": "all" }} />
-              <circle cx={p.x} cy={p.y} r={r} fill={color} stroke={p.frontier ? "#0f172a" : "none"} stroke-width="1" style={{ "pointer-events": "none" }} />
-              <Show when={p.frontier}>
+              <circle cx={p.x} cy={p.y} r={r() + 7} fill="transparent" style={{ "pointer-events": "all" }} />
+              <circle cx={p.x} cy={p.y} r={r()} fill={color()} stroke={p.frontier ? "#0f172a" : "none"} stroke-width="1" style={{ "pointer-events": "none" }} />
+              <Show when={p.m.tiered}>
                 <text
-                  x={p.x + 8}
-                  y={p.y - 7}
-                  fill={selected ? "#f59e0b" : "#22d3ee"}
-                  font-size="9"
+                  x={p.x}
+                  y={p.y - 12}
+                  text-anchor="middle"
+                  fill={selected() ? "#f59e0b" : "#a78bfa"}
+                  font-size="8"
                   style={{ "pointer-events": "none" }}
                 >
-                  {p.m.name}
+                  {`×${p.m.tiers?.[0]?.inputMultiplier ?? 1}`}
                 </text>
               </Show>
             </g>
           )
         }}
       </For>
+
+      <For each={frontierLabels()}>
+        {(l) => (
+          <text x={l.x} y={l.y} text-anchor={l.anchor} fill={props.selectedID === l.m.modelID ? "#f59e0b" : "#22d3ee"} font-size="9" style={{ "pointer-events": "none" }}>
+            {l.m.name}
+          </text>
+        )}
+      </For>
       </svg>
       <Show when={hover()}>
         {(h) => {
           const m = h().m
-          // Позиция тултипа в百分比 ключа viewBox → контейнер.
-          const left = Math.min(88, (h().x / W) * 100 + 2)
-          const top = Math.max(2, (h().y / H) * 100 - 16)
+          const tiered = !!(m.tiers?.length)
+          const left = Math.min(62, (h().x / W) * 100 + 2)
+          const top = Math.max(2, (h().y / H) * 100 - 18)
           return (
             <div
               style={{
                 position: "absolute",
                 left: `${left}%`,
                 top: `${top}%`,
-                "max-width": "260px",
+                "max-width": "240px",
                 "min-width": "150px",
                 padding: "7px 9px",
                 background: "#1e1e28",
-                border: "1px solid #22d3ee",
+                border: `1px solid ${tiered ? "#a78bfa" : "#22d3ee"}`,
                 "border-radius": "6px",
                 color: "#e4e4e7",
                 "font-size": "12px",
@@ -189,10 +265,13 @@ function Chart(props: { models: ModelWire[]; frontier: ModelWire[]; selectedID: 
                 "z-index": 10,
               }}
             >
-              <div style={{ "font-weight": 600, color: "#22d3ee", "white-space": "normal", "word-break": "break-word" }}>{m.name}</div>
+              <div style={{ "font-weight": 600, color: tiered ? "#a78bfa" : "#22d3ee", "white-space": "normal", "word-break": "break-word" }}>{m.name}</div>
               <div style={{ color: "#a1a1aa" }}>{m.provider} · контекст {m.context}</div>
-              <div>Качество: <b>{m.quality}</b>/100 · цена: <b>{fmt(m.blended)}</b>/1M</div>
+              <div>Качество: <b>{m.quality}</b>/100 · цена: <b>{(m.blended ?? 0) <= 0 ? "бесплатно" : fmt(m.blended)}</b>{(m.blended ?? 1) > 0 ? "/1M" : ""}</div>
               <div>Value: <b>{m.value?.toFixed(1) ?? "—"}</b> · скидка: <b>{m.discount ?? "—"}%</b></div>
+              <Show when={tiered}>
+                <div style={{ color: "#a78bfa", "margin-top": "2px" }}>Тарифы по контексту: {tierLabel(m)}</div>
+              </Show>
             </div>
           )
         }}
@@ -214,12 +293,23 @@ function ParetoPanel(props: { client: any }) {
   const [error, setError] = createSignal<string | null>(null)
   const [selectedID, setSelectedID] = createSignal<string | null>(null)
   const [showFree, setShowFree] = createSignal(false)
+  const [tieredOnly, setTieredOnly] = createSignal(false)
+  const [provider, setProvider] = createSignal("")
+  const [query, setQuery] = createSignal("")
+
+  const providers = createMemo(() => [...new Set(models().map((m) => m.provider))].sort())
 
   const visible = createMemo(() => {
-    const list = models()
-    return showFree() ? list : list.filter((m) => !(m.blended !== null && m.blended < 0.01))
+    let list = models()
+    if (!showFree()) list = list.filter((m) => !((m.blended ?? 1) < 0.01))
+    if (tieredOnly()) list = list.filter((m) => m.tiered)
+    if (provider()) list = list.filter((m) => m.provider === provider())
+    const q = query().trim().toLowerCase()
+    if (q) list = list.filter((m) => m.name.toLowerCase().includes(q))
+    return list
   })
   const frontier = createMemo(() => paretoFrontier(visible()))
+  const tieredCount = createMemo(() => models().filter((m) => m.tiered).length)
   const selected = createMemo(() => models().find((m) => m.modelID === selectedID()) ?? null)
 
   const load = async () => {
@@ -284,14 +374,44 @@ function ParetoPanel(props: { client: any }) {
         <div style={{ color: "#4ade80" }}>{updateMsg()}</div>
       </Show>
       <div style={{ color: "#8a8a95" }}>
-        Снапшот: {fmtTime(at())} · моделей: {visible().length} · на фронтьере: {frontier().length}
+        Снапшот: {fmtTime(at())} · моделей: {visible().length} · на фронтьере: {frontier().length} · с тарифами по контексту: {tieredCount()}
       </div>
-      <label style={{ display: "flex", "align-items": "center", gap: "6px" }}>
-        <input type="checkbox" checked={showFree()} onChange={(e) => setShowFree(e.currentTarget.checked)} />
-        Показывать Free-модели (цена ~0)
-      </label>
+      <div style={{ display: "flex", gap: "6px", "flex-wrap": "wrap", "align-items": "center" }}>
+        <select
+          value={provider()}
+          onChange={(e) => setProvider(e.currentTarget.value)}
+          title="Фильтр по провайдеру"
+          style={{ background: "#1e1e28", color: "#e4e4e7", border: "1px solid #3a3a45", "border-radius": "6px", padding: "3px 6px", "font-size": "12px" }}
+        >
+          <option value="">Все провайдеры</option>
+          <For each={providers()}>{(p) => <option value={p}>{p}</option>}</For>
+        </select>
+        <input
+          type="text"
+          value={query()}
+          onInput={(e) => setQuery(e.currentTarget.value)}
+          placeholder="Поиск модели…"
+          style={{ background: "#1e1e28", color: "#e4e4e7", border: "1px solid #3a3a45", "border-radius": "6px", padding: "3px 8px", "font-size": "12px", width: "140px" }}
+        />
+      </div>
+      <div style={{ display: "flex", gap: "14px", "flex-wrap": "wrap" }}>
+        <label style={{ display: "flex", "align-items": "center", gap: "6px" }}>
+          <input type="checkbox" checked={showFree()} onChange={(e) => setShowFree(e.currentTarget.checked)} />
+          Free-модели (цена ~0)
+        </label>
+        <label style={{ display: "flex", "align-items": "center", gap: "6px" }} title="Показать только модели с контекстными тарифами">
+          <input type="checkbox" checked={tieredOnly()} onChange={(e) => setTieredOnly(e.currentTarget.checked)} />
+          Только с тарифами по контексту
+        </label>
+      </div>
+      <div style={{ color: "#8a8a95", "font-size": "12px" }}>
+        <span style={{ color: "#22d3ee" }}>●</span> фронтьер · <span style={{ color: "#a78bfa" }}>● ×N</span> тариф по контексту (цены свыше порога умножаются) · <span style={{ color: "#4b5563" }}>●</span> free
+      </div>
       <Show when={error()}>
-        <div style={{ color: "#f87171" }}>Ошибка: {error()}</div>
+        <div style={{ display: "flex", "align-items": "center", gap: "8px" }}>
+          <span style={{ color: "#f87171" }}>Ошибка: {error()}</span>
+          <button onClick={() => void load()}>Повторить</button>
+        </div>
       </Show>
 
       <Chart models={visible()} frontier={frontier()} selectedID={selectedID()} onSelect={setSelectedID} />
@@ -300,7 +420,7 @@ function ParetoPanel(props: { client: any }) {
         {(sel) => {
           const m = sel()
           return (
-            <div style={{ border: "1px solid #22d3ee", "border-radius": "8px", padding: "10px", background: "#16161d" }}>
+            <div style={{ border: `1px solid ${m.tiered ? "#a78bfa" : "#22d3ee"}`, "border-radius": "8px", padding: "10px", background: "#16161d" }}>
               <strong>{m.name}</strong> <span style={{ color: "#8a8a95" }}>({m.provider})</span>
               <div style={{ display: "grid", "grid-template-columns": "auto 1fr", gap: "2px 12px", "margin-top": "6px" }}>
                 <span style={{ color: "#8a8a95" }}>Качество</span><span>{m.quality} / 100</span>
@@ -311,6 +431,18 @@ function ParetoPanel(props: { client: any }) {
                 <span style={{ color: "#8a8a95" }}>Скидка</span><span>{m.discount !== null ? `${m.discount}%` : "—"}</span>
                 <span style={{ color: "#8a8a95" }}>Контекст</span><span>{m.context}</span>
               </div>
+              <Show when={m.tiered}>
+                <div style={{ "margin-top": "8px", padding: "7px 9px", background: "#1b1533", border: "1px solid #a78bfa", "border-radius": "6px", "font-size": "12px" }}>
+                  <div style={{ color: "#a78bfa", "font-weight": 600, "margin-bottom": "3px" }}>Тарифы по длине контекста</div>
+                  <div>Базовые цены действуют до порога; свыше него применяются множители.</div>
+                  <div style={{ "margin-top": "2px" }}>
+                    Порог: <b>{m.tiers?.[0]?.thresholdTokens ? `>${fmtCtx(m.tiers[0].thresholdTokens)}` : "—"}</b> · вход <b>{fmtMul(m.tiers?.[0]?.inputMultiplier ?? 1)}</b> · выход <b>{fmtMul(m.tiers?.[0]?.outputMultiplier ?? 1)}</b>
+                  </div>
+                  <div style={{ "margin-top": "2px", color: "#a1a1aa" }}>
+                    Пример: контекст 500K → in {m.input !== null ? fmt(m.input * (m.tiers?.[0] && (!m.tiers[0].thresholdTokens || 500_000 > m.tiers[0].thresholdTokens) ? m.tiers[0].inputMultiplier : 1)) : "—"} / out {m.output !== null ? fmt(m.output * (m.tiers?.[0] && (!m.tiers[0].thresholdTokens || 500_000 > m.tiers[0].thresholdTokens) ? m.tiers[0].outputMultiplier : 1)) : "—"} $/1M
+                  </div>
+                </div>
+              </Show>
             </div>
           )
         }}
@@ -324,11 +456,31 @@ function ParetoPanel(props: { client: any }) {
               <li>
                 <span style={{ cursor: "pointer" }} onClick={() => setSelectedID(m.modelID)}>
                   {m.name} — {m.quality} очков · {fmt(m.blended)} за 1M
+                  <Show when={m.tiered}> <span style={{ color: "#a78bfa" }}>· {tierLabel(m)}</span></Show>
                 </span>
               </li>
             )}
           </For>
         </ol>
+      </details>
+
+      <details style={{ "margin-top": "2px" }}>
+        <summary style={{ cursor: "pointer" }}>Тарифы по длине контекста ({tieredCount()})</summary>
+        <div style={{ "margin-top": "6px", display: "flex", "flex-direction": "column", gap: "4px", "font-size": "12px" }}>
+          <Show when={tieredCount() === 0}>
+            <span style={{ color: "#8a8a95" }}>Нет моделей с контекстными тарифами.</span>
+          </Show>
+          <For each={models().filter((m) => m.tiered).sort((a, b) => (a.blended ?? Infinity) - (b.blended ?? Infinity))}>
+            {(m) => (
+              <div style={{ display: "flex", gap: "6px", "flex-wrap": "wrap", "align-items": "baseline" }}>
+                <span style={{ cursor: "pointer", color: selectedID() === m.modelID ? "#f59e0b" : "#e4e4e7" }} onClick={() => setSelectedID(m.modelID)}>
+                  <b>{m.name}</b>
+                </span>
+                <span style={{ color: "#8a8a95" }}>{fmt(m.input)} / {fmt(m.output)} $/1M · {tierLabel(m)}</span>
+              </div>
+            )}
+          </For>
+        </div>
       </details>
     </div>
   )
@@ -378,7 +530,7 @@ export default Plugin.define({
     ctx.add(Command, () => ({
       id: "open-pareto",
       title: "Pareto frontier — цена/качество моделей",
-      keywords: "teamo teamorouter price quality pareto",
+      keywords: "teamo teamorouter price quality pareto tiered context",
       section: "model",
       slash: { name: "pareto" },
       bind: "mod+shift+p",

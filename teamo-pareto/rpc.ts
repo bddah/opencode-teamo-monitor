@@ -15,6 +15,8 @@ export interface ModelWire {
   discount: number | null
   context: string
   unit: string
+  tiered: boolean
+  tiers: Array<{ thresholdTokens: number | null; inputMultiplier: number; outputMultiplier: number }>
 }
 
 const snapshotOutput = {
@@ -50,6 +52,11 @@ export const TeamoRpc = Rpc.define({
         required: ["added", "total", "at"],
         additionalProperties: false,
       },
+    },
+    // Models with context-tiered pricing (threshold + input/output multipliers).
+    tieredPricing: {
+      input: { type: "object", additionalProperties: false },
+      output: snapshotOutput,
     },
   },
   events: {},

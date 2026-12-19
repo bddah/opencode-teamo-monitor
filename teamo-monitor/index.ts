@@ -1,5 +1,5 @@
 import { Plugin } from "@opencode/plugin"
-import { readFileSync, writeFileSync } from "node:fs"
+import { readFileSync, writeFileSync, statSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { TeamoRpc, type ModelWire } from "./rpc.js"
@@ -7,6 +7,12 @@ import { TeamoRpc, type ModelWire } from "./rpc.js"
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
+
+interface ContextTier {
+  thresholdTokens: number | null // multipliers apply above this context length
+  inputMultiplier: number
+  outputMultiplier: number
+}
 
 interface Price {
   modelID: string
@@ -22,9 +28,11 @@ interface Price {
   cacheIn: number | null
   cacheOut: number | null
   quality: number // 0..100
-  blended: number | null // input + outputWeight*output
+  blended: number | null // input + outputWeight * output
   value: number | null // quality / blended
   available: boolean
+  tiered: boolean // has context-tiered pricing
+  tiers: ContextTier[]
 }
 
 interface Snapshot {
@@ -36,7 +44,7 @@ interface Change {
   at: number
   modelID: string
   name: string
-  field: "input" | "output" | "new" | "removed"
+  field: "input" | "output" | "new" | "removed" | "tier"
   before: number | null
   after: number | null
   pct: number | null
@@ -48,9 +56,23 @@ interface Change {
 // ---------------------------------------------------------------------------
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
-const QUALITY_RAW = JSON.parse(readFileSync(join(__dirname, "quality.json"), "utf8")) as {
-  fallback: number
-  scores: Record<string, number>
+
+// quality.json перечитывается при изменении mtime – правки подхватываются без
+// перезапуска OpenCode.
+let qualityCache: { fallback: number; scores: Record<string, number>; mtime: number } | null = null
+
+function loadQuality(): { fallback: number; scores: Record<string, number> } {
+  const path = join(__dirname, "quality.json")
+  try {
+    const mtime = statSync(path).mtimeMs
+    if (!qualityCache || qualityCache.mtime !== mtime) {
+      const raw = JSON.parse(readFileSync(path, "utf8")) as { fallback?: number; scores?: Record<string, number> }
+      qualityCache = { fallback: raw.fallback ?? 70, scores: raw.scores ?? {}, mtime }
+    }
+  } catch {
+    qualityCache ??= { fallback: 70, scores: {}, mtime: 0 }
+  }
+  return qualityCache
 }
 
 function parseNum(text: string | null | undefined): number | null {
@@ -59,11 +81,6 @@ function parseNum(text: string | null | undefined): number | null {
   if (!/^[\d.]+$/.test(clean)) return null
   const n = Number(clean)
   return Number.isFinite(n) ? n : null
-}
-
-function qualityFor(modelID: string, name: string, fallback: number): number {
-  const q = QUALITY_RAW.scores[modelID] ?? QUALITY_RAW.scores[name] ?? QUALITY_RAW.scores[name.toLowerCase()]
-  return q ?? fallback
 }
 
 function detectUnit(context: string): Price["unit"] {
@@ -75,9 +92,107 @@ function detectUnit(context: string): Price["unit"] {
   return "tokens"
 }
 
+function formatCtx(tokens: number | null | undefined): string {
+  if (!tokens || tokens <= 0) return "-"
+  if (tokens >= 1_000_000) return `${Number((tokens / 1_000_000).toFixed(1))}M`
+  return `${Math.round(tokens / 1000)}K`
+}
+
 // ---------------------------------------------------------------------------
-// HTML parsing (teamorouter.com/models — server-rendered table)
+// Flight-JSON parsing (preferred source: structured data embedded in page)
 // ---------------------------------------------------------------------------
+
+interface FlightModel {
+  id?: string
+  display_name?: string
+  owned_by?: string
+  billing_mode?: string
+  context_tier_pricing?: { threshold_tokens?: number; input_multiplier?: number; output_multiplier?: number } | null
+  context_window?: number | null
+  cost?: { input?: number; output?: number; cached_input?: number; cache_read?: number } | null
+  list_cost?: { input?: number; output?: number } | null
+  discount_rate?: number
+}
+
+const flightObjectRe = /\{\\?"route_quotes\\?":/g
+
+// Извлекает сбалансированный {...} начиная с позиции start (JSON в полёте React
+// экранирован, но фигурные скобки не экранируются, поэтому depth-подсчёт надёжен).
+function extractBalancedObject(s: string, start: number): string | null {
+  let depth = 0
+  for (let i = start; i < s.length; i++) {
+    const c = s[i]
+    if (c === "{") depth++
+    else if (c === "}") {
+      depth--
+      if (depth === 0) return s.slice(start, i + 1)
+    }
+  }
+  return null
+}
+
+function parseFlightJSON(html: string, outputWeight: number): Price[] {
+  const out: Price[] = []
+  const seen = new Set<string>()
+  const re = /\{\\?"route_quotes\\?":/g
+  let m: RegExpExecArray | null
+  while ((m = re.exec(html)) !== null) {
+    const raw = extractBalancedObject(html, m.index)
+    if (!raw) continue
+    let j: FlightModel | null = null
+    try {
+      j = JSON.parse(raw.replace(/\\"/g, '"')) as FlightModel
+    } catch {
+      continue
+    }
+    if (!j?.id || !j.display_name || seen.has(j.id)) continue
+    if (j.billing_mode && j.billing_mode !== "token") continue
+    seen.add(j.id)
+    out.push(makePrice(j, j.id, j.display_name, outputWeight))
+  }
+  return out
+}
+
+function makePrice(j: FlightModel, id: string, name: string, outputWeight: number): Price {
+  const { fallback, scores } = loadQuality()
+  const quality = scores[id] ?? scores[name] ?? scores[name.toLowerCase()] ?? fallback
+  const input = j.cost?.input ?? null
+  const output = j.cost?.output ?? null
+  const blended = input !== null && output !== null ? input + outputWeight * output : null
+  const value = blended !== null && blended > 0 && quality > 0 ? quality / blended : null
+  const tier = j.context_tier_pricing
+  const tiers: ContextTier[] = tier
+    ? [
+        {
+          thresholdTokens: typeof tier.threshold_tokens === "number" && tier.threshold_tokens > 0 ? tier.threshold_tokens : null,
+          inputMultiplier: typeof tier.input_multiplier === "number" ? tier.input_multiplier : 1,
+          outputMultiplier: typeof tier.output_multiplier === "number" ? tier.output_multiplier : 1,
+        },
+      ]
+    : []
+  return {
+    modelID: id,
+    name,
+    provider: j.owned_by ?? "-",
+    discount: typeof j.discount_rate === "number" ? Math.round((1 - j.discount_rate) * 100) : null,
+    context: formatCtx(j.context_window),
+    unit: "tokens",
+    listInput: j.list_cost?.input ?? null,
+    listOutput: j.list_cost?.output ?? null,
+    input,
+    output,
+    cacheIn: j.cost?.cached_input ?? j.cost?.cache_read ?? null,
+    cacheOut: null,
+    quality,
+    blended,
+    value,
+    available: value !== null,
+    tiered: tiers.length > 0,
+    tiers,
+  }
+}
+
+// --- Fallback: HTML table (used if the flight JSON is absent or changed) ----
 
 const hrefRe = /href="\/models\/([^"?]+)"[^>]*>([^<]+)<\/a>/g
 const discountRe = /(\d+(?:\.\d+)?)%\s*off/i
@@ -85,7 +200,7 @@ const providerRe = /text-text-tertiary">([^<]+)</
 const contextRe = /<td class="px-3 py-5 tabular-nums text-text-secondary">([^<]+)<\/td>/
 const pricePairRe = /line-through decoration-1">\$([\d.]+)<\/span><span class="[^"]*">\$([\d.]+)<\/span>/g
 
-function parseModelsHTML(html: string, fallbackQuality: number): Price[] {
+function parseTableRows(html: string, outputWeight: number): Price[] {
   const rows = html.split(/<tr[^>]*>/).slice(1)
   const prices: Price[] = []
 
@@ -114,8 +229,9 @@ function parseModelsHTML(html: string, fallbackQuality: number): Price[] {
     const unit = detectUnit(context)
 
     const discount = discountM ? Number(discountM[1]) : null
-    const quality = qualityFor(modelID, name, fallbackQuality)
-    const blended = teamoIn !== null && teamoOut !== null ? teamoIn + teamoOut : null
+    const { fallback, scores } = loadQuality()
+    const quality = scores[modelID] ?? scores[name] ?? scores[name.toLowerCase()] ?? fallback
+    const blended = teamoIn !== null && teamoOut !== null ? teamoIn + outputWeight * teamoOut : null
     const value = blended !== null && blended > 0 && quality > 0 ? quality / blended : null
 
     prices.push({
@@ -135,19 +251,62 @@ function parseModelsHTML(html: string, fallbackQuality: number): Price[] {
       blended,
       value,
       available: !context.toLowerCase().includes("not announced") && value !== null,
+      tiered: false,
+      tiers: [],
     })
   }
   return prices
 }
 
-async function fetchPricing(url: string, signal?: AbortSignal): Promise<Price[]> {
+function dedupe(prices: Price[]): Price[] {
+  const byID = new Map<string, Price>()
+  for (const p of prices) {
+    // Быстрые варианты моделей ("(fast)") не должны затирать основную запись.
+    if (!byID.has(p.modelID)) byID.set(p.modelID, p)
+  }
+  return [...byID.values()]
+}
+
+function parseModelsHTML(html: string, outputWeight: number): Price[] {
+  return dedupe([...parseFlightJSON(html, outputWeight), ...parseTableRows(html, outputWeight)])
+}
+
+async function fetchPricing(url: string, outputWeight: number, signal?: AbortSignal): Promise<Price[]> {
   const res = await fetch(url, {
     signal,
     headers: { "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" },
   })
   if (!res.ok) throw new Error(`HTTP ${res.status} from ${url}`)
   const html = await res.text()
-  return parseModelsHTML(html, QUALITY_RAW.fallback)
+  const prices = parseModelsHTML(html, outputWeight)
+  if (!prices.length) throw new Error(`Не удалось распарсить модели с ${url} (возможно, изменилась вёрстка)`)
+  return prices
+}
+
+// ---------------------------------------------------------------------------
+// Tier pricing helpers
+// ---------------------------------------------------------------------------
+
+function tierNote(p: Price): string {
+  const t = p.tiers?.[0]
+  if (!t) return ""
+  const th = t.thresholdTokens ? `>${formatCtx(t.thresholdTokens)}` : "весь контекст"
+  return `${th}: in ×${t.inputMultiplier}, out ×${t.outputMultiplier}`
+}
+
+function effectiveForContext(p: Price, contextTokens: number): { input: number | null; output: number | null } {
+  let inMul = 1
+  let outMul = 1
+  for (const t of p.tiers) {
+    if (t.thresholdTokens === null || contextTokens > t.thresholdTokens) {
+      inMul *= t.inputMultiplier
+      outMul *= t.outputMultiplier
+    }
+  }
+  return {
+    input: p.input !== null ? p.input * inMul : null,
+    output: p.output !== null ? p.output * outMul : null,
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -174,14 +333,21 @@ function rankByValue(prices: Price[], limit: number, includeNonTokens: boolean, 
     .slice(0, limit)
 }
 
+function money(v: number | null): string {
+  if (v === null) return "—"
+  // Убираем шум плавающей точки: 9.600000000000001 → 9.6
+  return `$${Number(v.toFixed(6))}`
+}
+
 function formatValueTable(items: Price[]): string {
-  const lines = ["| # | Модель | Провайдер | Quality | In $/1M | Out $/1M | Blend | Value (Q/$) | Скидка |", "|---|---|---|---|---|---|---|---|---|"]
+  const lines = ["| # | Модель | Провайдер | Quality | In $/1M | Out $/1M | Blend | Value (Q/$) | Скидка | Тарифы по контексту |", "|---|---|---|---|---|---|---|---|---|---|"]
   items.forEach((p, i) => {
     const blend = p.blended !== null ? `$${p.blended.toFixed(4)}` : "—"
     const val = p.value !== null ? p.value.toFixed(1) : "—"
     const disc = p.discount !== null ? `${p.discount}%` : "—"
+    const tier = p.tiered ? tierNote(p) : "—"
     lines.push(
-      `| ${i + 1} | ${p.name} | ${p.provider} | ${p.quality} | ${p.input !== null ? `$${p.input}` : "—"} | ${p.output !== null ? `$${p.output}` : "—"} | ${blend} | ${val} | ${disc} |`,
+      `| ${i + 1} | ${p.name} | ${p.provider} | ${p.quality} | ${money(p.input)} | ${money(p.output)} | ${blend} | ${val} | ${disc} | ${tier} |`,
     )
   })
   return lines.join("\n")
@@ -204,6 +370,7 @@ export default Plugin.define({
       minQuality: 0,
       excludeFree: true,
       maxSnapshots: 200,
+      fetchTimeoutMs: 15000,
       notify: "log", // "log" | "file" | "off" — how significant changes are reported
       ...(ctx.options as Record<string, unknown>),
     } as {
@@ -216,12 +383,14 @@ export default Plugin.define({
       minQuality: number
       excludeFree: boolean
       maxSnapshots: number
+      fetchTimeoutMs: number
       notify: "log" | "file" | "off"
     }
 
     const reportPath = join(__dirname, "report.md")
 
     // --- storage helpers -----------------------------------------------------
+
     const snapKey = "teamo:snapshots"
     const changeKey = "teamo:changes"
 
@@ -232,18 +401,27 @@ export default Plugin.define({
       return ((await ctx.storage.get(changeKey)) as Change[]) ?? []
     }
 
-    async function runCheck(signal?: AbortSignal): Promise<{ prices: Price[]; changes: Change[] }> {
-      const prices = await fetchPricing(opts.fetchUrl, signal)
-      const prev = await loadSnapshots()
-      const last = prev.at(-1)
+    // Единая очередь записи: фоновой tick, refresh и updateModels не должны
+    // перезатирать снапшоты друг друга.
+    let writeQueue: Promise<void> = Promise.resolve()
+    function enqueue<T>(fn: () => Promise<T>): Promise<T> {
+      const next = writeQueue.then(fn)
+      writeQueue = next.then(
+        () => undefined,
+        () => undefined,
+      )
+      return next
+    }
 
+    function detectChanges(prev: Snapshot | undefined, prices: Price[]): Change[] {
       const changes: Change[] = []
-      if (last) {
-        const byID = new Map(last.prices.map((p) => [p.modelID, p]))
+      const now = Date.now()
+      if (prev) {
+        const byID = new Map(prev.prices.map((p) => [p.modelID, p]))
         for (const p of prices) {
           const old = byID.get(p.modelID)
           if (!old) {
-            changes.push({ at: Date.now(), modelID: p.modelID, name: p.name, field: "new", before: null, after: p.value, pct: null, note: `Новая модель ${p.name} (${p.provider}), value ${p.value?.toFixed(1)}` })
+            changes.push({ at: now, modelID: p.modelID, name: p.name, field: "new", before: null, after: p.value, pct: null, note: `Новая модель ${p.name} (${p.provider}), value ${p.value?.toFixed(1)}` })
             continue
           }
           const th = opts.changeThresholdPct
@@ -251,50 +429,74 @@ export default Plugin.define({
             if (before === null || after === null || before === 0) return
             const pct = ((after - before) / before) * 100
             if (Math.abs(pct) >= th) {
-              changes.push({ at: Date.now(), modelID: p.modelID, name: p.name, field, before, after, pct, note: `${p.name}: ${field} ${before} → ${after} (${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%)` })
+              changes.push({ at: now, modelID: p.modelID, name: p.name, field, before, after, pct, note: `${p.name}: ${field} ${before} → ${after} (${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%)` })
             }
           }
           check("input", old.input, p.input)
           check("output", old.output, p.output)
+          // Тарифы по длине контекста: сравниваем порог и множители.
+          const tierKey = (x: Price) => JSON.stringify(x.tiers ?? [])
+          if (tierKey(old) !== tierKey(p)) {
+            const label = !old.tiered && p.tiered
+              ? `появились (${tierNote(p)})`
+              : old.tiered && !p.tiered
+                ? "исчезли"
+                : `изменились: было ${tierNote(old) || "—"} → стало ${tierNote(p) || "—"}`
+            changes.push({ at: now, modelID: p.modelID, name: p.name, field: "tier", before: null, after: null, pct: null, note: `${p.name}: тарифы по контексту ${label}` })
+          }
         }
-        for (const old of last.prices) {
+        for (const old of prev.prices) {
           if (!prices.some((p) => p.modelID === old.modelID)) {
-            changes.push({ at: Date.now(), modelID: old.modelID, name: old.name, field: "removed", before: null, after: null, pct: null, note: `Модель ${old.name} исчезла из прайса` })
+            changes.push({ at: now, modelID: old.modelID, name: old.name, field: "removed", before: null, after: null, pct: null, note: `Модель ${old.name} исчезла из прайса` })
           }
         }
       }
+      return changes
+    }
 
-      const snapshots = await loadSnapshots()
-      snapshots.push({ at: Date.now(), prices })
-      while (snapshots.length > opts.maxSnapshots) snapshots.shift()
-      await ctx.storage.set(snapKey, snapshots)
-
-      if (changes.length) {
-        const all = await loadChanges()
-        all.push(...changes)
-        await ctx.storage.set(changeKey, all.slice(-200))
-        // Report significant changes
-        if (opts.notify === "log") {
-          console.log("[teamo-monitor] Изменения цен:")
-          for (const c of changes) console.log(`  - ${c.note}`)
+    async function persistPrices(prices: Price[], withChangeDetection: boolean): Promise<Change[]> {
+      return enqueue(async () => {
+        const snapshots = await loadSnapshots()
+        const prev = snapshots.at(-1)
+        const changes = withChangeDetection ? detectChanges(prev, prices) : []
+        // Дедупликация: если последний снапшот свежее 5 минут, не создаём дубликат.
+        if (prev && Date.now() - prev.at < 5 * 60_000) {
+          snapshots[snapshots.length - 1] = { at: Date.now(), prices }
+        } else {
+          snapshots.push({ at: Date.now(), prices })
         }
-        if (opts.notify === "file" || opts.notify === "log") {
-          try {
-            const report = renderReport(prices, changes)
-            writeFileSync(reportPath, report, "utf8")
-          } catch (e) {
-            console.error("[teamo-monitor] Не удалось записать отчёт:", e)
+        while (snapshots.length > opts.maxSnapshots) snapshots.shift()
+        await ctx.storage.set(snapKey, snapshots)
+
+        if (changes.length) {
+          const all = await loadChanges()
+          all.push(...changes)
+          await ctx.storage.set(changeKey, all.slice(-200))
+          if (opts.notify !== "off") {
+            for (const c of changes) console.log(`[teamo-monitor] ${c.note}`)
+            if (opts.notify === "file" || opts.notify === "log") {
+              try {
+                writeFileSync(reportPath, renderReport(prices, changes), "utf8")
+              } catch (e) {
+                console.error("[teamo-monitor] Не удалось записать отчёт:", e)
+              }
+            }
           }
         }
-      }
+        return changes
+      })
+    }
 
+    async function runCheck(signal?: AbortSignal): Promise<{ prices: Price[]; changes: Change[] }> {
+      const prices = await fetchPricing(opts.fetchUrl, opts.outputWeight, signal)
+      const changes = await persistPrices(prices, true)
       return { prices, changes }
     }
 
     function renderReport(prices: Price[], changes: Change[]): string {
       const top = rankByValue(prices, opts.defaultLimit, opts.includeNonTokens, opts.minQuality, opts.excludeFree)
       const parts: string[] = []
-      parts.push(`# TeamoRouter мониторинг — ${new Date().toLocaleString("ru-RU")}`)
+      parts.push(`# TeamoRouter мониторинг – ${new Date().toLocaleString("ru-RU")}`)
       parts.push("")
       parts.push("## Топ по цене/качеству (качество / $ за 1M вход+выход)")
       parts.push(formatValueTable(top))
@@ -304,6 +506,15 @@ export default Plugin.define({
         for (const c of changes) parts.push(`- ${c.note}`)
       } else {
         parts.push("- Изменений нет")
+      }
+      parts.push("")
+      const tiered = prices.filter((p) => p.tiered)
+      parts.push(`## Тарифы по длине контекста (${tiered.length} моделей)`)
+      if (tiered.length) {
+        const lines = tiered.map((p) => `- **${p.name}** (${p.provider}): базовые in ${money(p.input)} / out ${money(p.output)} $/1M; ${tierNote(p)}`)
+        parts.push(...lines)
+      } else {
+        parts.push("- Нет моделей с контекстными тарифами")
       }
       parts.push("")
       parts.push(`Всего моделей: ${prices.filter((p) => p.available).length}`)
@@ -333,6 +544,8 @@ export default Plugin.define({
         discount: p.discount,
         context: p.context,
         unit: p.unit,
+        tiered: p.tiered,
+        tiers: p.tiers,
       }
     }
 
@@ -341,37 +554,46 @@ export default Plugin.define({
         const snapshots = await loadSnapshots()
         const last = snapshots.at(-1)
         if (!last) {
-          const prices = await fetchPricing(opts.fetchUrl)
+          const prices = await fetchPricing(opts.fetchUrl, opts.outputWeight)
+          await persistPrices(prices, false)
           return { at: Date.now(), prices: prices.map(toWire) }
         }
         return { at: last.at, prices: last.prices.map(toWire) }
       },
       refresh: async (_input, context) => {
-        const prices = await fetchPricing(opts.fetchUrl, context.signal)
-        const snapshots = await loadSnapshots()
-        snapshots.push({ at: Date.now(), prices })
-        while (snapshots.length > opts.maxSnapshots) snapshots.shift()
-        await ctx.storage.set(snapKey, snapshots)
+        const prices = await fetchPricing(opts.fetchUrl, opts.outputWeight, context.signal)
+        await persistPrices(prices, true)
         return { at: Date.now(), prices: prices.map(toWire) }
       },
       updateModels: async (_input, context) => {
-        const prices = await fetchPricing(opts.fetchUrl, context.signal)
+        const prices = await fetchPricing(opts.fetchUrl, opts.outputWeight, context.signal)
         // Синхронизируем карту качества: новые модели получают fallback-оценку.
+        const qPath = join(__dirname, "quality.json")
+        let raw: { fallback: number; scores: Record<string, number> }
+        try {
+          raw = JSON.parse(readFileSync(qPath, "utf8")) as { fallback: number; scores: Record<string, number> }
+        } catch {
+          raw = { fallback: loadQuality().fallback, scores: { ...loadQuality().scores } }
+        }
         let added = 0
         for (const p of prices) {
-          if (QUALITY_RAW.scores[p.modelID] === undefined && QUALITY_RAW.scores[p.name] === undefined) {
-            QUALITY_RAW.scores[p.modelID] = QUALITY_RAW.fallback
+          if (raw.scores[p.modelID] === undefined && raw.scores[p.name] === undefined && raw.scores[p.name.toLowerCase()] === undefined) {
+            raw.scores[p.modelID] = raw.fallback
             added++
           }
         }
-        if (added) {
-          writeFileSync(join(__dirname, "quality.json"), JSON.stringify(QUALITY_RAW, null, 2), "utf8")
-        }
-        const snapshots = await loadSnapshots()
-        snapshots.push({ at: Date.now(), prices })
-        while (snapshots.length > opts.maxSnapshots) snapshots.shift()
-        await ctx.storage.set(snapKey, snapshots)
+        if (added) writeFileSync(qPath, JSON.stringify(raw, null, 2), "utf8")
+        await persistPrices(prices, true)
         return { added, total: prices.length, at: Date.now() }
+      },
+      tieredPricing: async () => {
+        const snapshots = await loadSnapshots()
+        const last = snapshots.at(-1)
+        if (!last) {
+          const prices = await fetchPricing(opts.fetchUrl, opts.outputWeight)
+          return { at: Date.now(), prices: prices.filter((p) => p.tiered).map(toWire) }
+        }
+        return { at: last.at, prices: last.prices.filter((p) => p.tiered).map(toWire) }
       },
     })
 
@@ -391,16 +613,24 @@ export default Plugin.define({
             includeNonTokens: { type: "boolean", description: "Включать image/task-модели (по умолчанию нет)" },
             minQuality: { type: "number", description: "Минимальное качество 0..100" },
             includeFree: { type: "boolean", description: "Включать Free-модели с ценой ~0 (по умолчанию исключаются)" },
+            contextTokens: { type: "number", description: "Пересчитать цены для этой длины контекста с учётом тарифов (напр. 500000)" },
           },
           additionalProperties: false,
         },
         execute: async (input, context) => {
           const { signal } = context
           const limit = input.limit ?? opts.defaultLimit
-          const prices = await fetchPricing(opts.fetchUrl, signal)
-          const filtered = input.provider
+          const prices = await fetchPricing(opts.fetchUrl, opts.outputWeight, signal)
+          let filtered = input.provider
             ? prices.filter((p) => p.provider.toLowerCase() === String(input.provider).toLowerCase())
             : prices
+          if (typeof input.contextTokens === "number" && input.contextTokens > 0) {
+            filtered = filtered.map((p) => {
+              const eff = effectiveForContext(p, input.contextTokens as number)
+              const blended = eff.input !== null && eff.output !== null ? eff.input + opts.outputWeight * eff.output : null
+              return { ...p, input: eff.input, output: eff.output, blended, value: blended !== null && blended > 0 && p.quality > 0 ? p.quality / blended : null }
+            })
+          }
           const top = rankByValue(
             filtered,
             limit,
@@ -408,7 +638,7 @@ export default Plugin.define({
             input.minQuality ?? opts.minQuality,
             !(input.includeFree ?? !opts.excludeFree),
           )
-          const header = `Цены: ${new Date().toISOString()}\nvalue = quality / (input + output) $ за 1M токенов\n\n`
+          const header = `Цены: ${new Date().toISOString()}\nvalue = quality / (input + output) $ за 1M токенов${typeof input.contextTokens === "number" ? `\nЦены пересчитаны для контекста > ${input.contextTokens} токенов (тарифы по контексту учтены)` : ""}\n\n`
           return { content: header + formatValueTable(top) }
         },
       })
@@ -417,7 +647,7 @@ export default Plugin.define({
         ...toolBase,
         name: "prices",
         description:
-          "Показать полный прайс-лист TeamoRouter (модель, провайдер, контекст, вход/выход $/1M, качество, скидка). Опционально отфильтровать по провайдеру или ключевому слову.",
+          "Показать полный прайс-лист TeamoRouter (модель, провайдер, контекст, вход/выход $/1M, качество, скидка, тарифы по контексту). Опционально отфильтровать по провайдеру или ключевому слову.",
         input: {
           type: "object",
           properties: {
@@ -425,24 +655,26 @@ export default Plugin.define({
             query: { type: "string", description: "Подстрока в имени модели" },
             sort: { type: "string", enum: ["price", "quality", "name"], description: "Сортировка (по умолчанию: цена)" },
             limit: { type: "number", description: "Максимум строк (по умолчанию 40)" },
+            tieredOnly: { type: "boolean", description: "Только модели с тарифами по длине контекста" },
           },
           additionalProperties: false,
         },
         execute: async (input, context) => {
-          const prices = await fetchPricing(opts.fetchUrl, context.signal)
+          const prices = await fetchPricing(opts.fetchUrl, opts.outputWeight, context.signal)
           let items = prices.filter((p) => p.available)
           if (input.provider) items = items.filter((p) => p.provider.toLowerCase() === String(input.provider).toLowerCase())
           if (input.query) items = items.filter((p) => p.name.toLowerCase().includes(String(input.query).toLowerCase()))
+          if (input.tieredOnly) items = items.filter((p) => p.tiered)
           const sort = input.sort ?? "price"
           if (sort === "price") items.sort((a, b) => (a.blended ?? Infinity) - (b.blended ?? Infinity))
           else if (sort === "quality") items.sort((a, b) => b.quality - a.quality)
           else items.sort((a, b) => a.name.localeCompare(b.name))
           items = items.slice(0, input.limit ?? 40)
 
-          const lines = ["| Модель | Провайдер | Контекст | In $/1M | Out $/1M | Качество | Скидка |", "|---|---|---|---|---|---|---|"]
+          const lines = ["| Модель | Провайдер | Контекст | In $/1M | Out $/1M | Качество | Скидка | Тарифы по контексту |", "|---|---|---|---|---|---|---|---|"]
           for (const p of items) {
             lines.push(
-              `| ${p.name} | ${p.provider} | ${p.context} | ${p.input !== null ? `$${p.input}` : "—"} | ${p.output !== null ? `$${p.output}` : "—"} | ${p.quality} | ${p.discount !== null ? `${p.discount}%` : "—"} |`,
+              `| ${p.name} | ${p.provider} | ${p.context} | ${money(p.input)} | ${money(p.output)} | ${p.quality} | ${p.discount !== null ? `${p.discount}%` : "—"} | ${p.tiered ? tierNote(p) : "—"} |`,
             )
           }
           return { content: `Прайс TeamoRouter (всего доступно: ${items.length})\n\n` + lines.join("\n") }
@@ -451,8 +683,43 @@ export default Plugin.define({
 
       editor.add({
         ...toolBase,
+        name: "tiered",
+        description:
+          "Показать модели TeamoRouter с тарифами по длине контекста: базовые цены, порог токенов и множители входа/выхода свыше порога. Опционально пересчитать конкретную модель для заданной длины контекста.",
+        input: {
+          type: "object",
+          properties: {
+            query: { type: "string", description: "Подстрока в имени модели" },
+            contextTokens: { type: "number", description: "Пересчитать цены для этой длины контекста (напр. 500000)" },
+            limit: { type: "number", description: "Максимум строк (по умолчанию 40)" },
+          },
+          additionalProperties: false,
+        },
+        execute: async (input, context) => {
+          const prices = await fetchPricing(opts.fetchUrl, opts.outputWeight, context.signal)
+          let items = prices.filter((p) => p.tiered)
+          if (input.query) items = items.filter((p) => p.name.toLowerCase().includes(String(input.query).toLowerCase()))
+          items.sort((a, b) => (a.blended ?? Infinity) - (b.blended ?? Infinity))
+          items = items.slice(0, input.limit ?? 40)
+          if (!items.length) return { content: "Моделей с тарифами по длине контекста не найдено." }
+
+          const ctxLabel = typeof input.contextTokens === "number" && input.contextTokens > 0 ? ` (цены для контекста ${input.contextTokens} токенов)` : ""
+          const lines = ["| Модель | Контекст | In базовая | Out базовая | Порог | In × | Out × | In при вашем контексте | Out при вашем контексте |", "|---|---|---|---|---|---|---|---|---|"]
+          for (const p of items) {
+            const t = p.tiers[0]
+            const eff = typeof input.contextTokens === "number" && input.contextTokens > 0 ? effectiveForContext(p, input.contextTokens as number) : null
+            lines.push(
+              `| ${p.name} | ${p.context} | ${money(p.input)} | ${money(p.output)} | ${t?.thresholdTokens ? formatCtx(t.thresholdTokens) : "—"} | ×${t?.inputMultiplier ?? 1} | ×${t?.outputMultiplier ?? 1} | ${eff ? money(eff.input) : "—"} | ${eff ? money(eff.output) : "—"} |`,
+            )
+          }
+          return { content: `Модели с тарифами по длине контекста TeamoRouter${ctxLabel}:\n\n` + lines.join("\n") }
+        },
+      })
+
+      editor.add({
+        ...toolBase,
         name: "changes",
-        description: "Показать последние значимые изменения цен TeamoRouter, обнаруженные фоновым мониторингом.",
+        description: "Показать последние значимые изменения цен TeamoRouter (включая тарифы по длине контекста), обнаруженные фоновым мониторингом.",
         input: {
           type: "object",
           properties: {
@@ -464,7 +731,7 @@ export default Plugin.define({
           const changes = await loadChanges()
           const recent = changes.slice(-(input?.limit ?? 30))
           if (!recent.length) return { content: "Изменений ещё не зафиксировано." }
-          const lines = recent.map((c) => `- ${new Date(c.at).toLocaleString("ru-RU")} — ${c.note}`)
+          const lines = recent.map((c) => `- ${new Date(c.at).toLocaleString("ru-RU")} – ${c.note}`)
           return { content: `Последние изменения цен TeamoRouter:\n\n${lines.join("\n")}` }
         },
       })
@@ -480,13 +747,14 @@ export default Plugin.define({
           const changes = await loadChanges()
           const lastAt = last ? new Date(last.at).toLocaleString("ru-RU") : "—"
           const available = last ? last.prices.filter((p) => p.available).length : 0
+          const tiered = last ? last.prices.filter((p) => p.tiered).length : 0
           return {
             content: [
               `Плагин teamo-monitor (глобально)`,
               `Источник: ${opts.fetchUrl}`,
               `Последняя проверка: ${lastAt}`,
               `Снапшотов в истории: ${snapshots.length} (лимит ${opts.maxSnapshots})`,
-              `Доступных моделей: ${available}`,
+              `Доступных моделей: ${available} (с тарифами по контексту: ${tiered})`,
               `Зафиксировано изменений: ${changes.length}`,
               `Отчёт: ${reportPath}`,
               `Интервал проверки: ${opts.intervalMinutes} мин`,
@@ -503,7 +771,10 @@ export default Plugin.define({
       if (running) return
       running = true
       try {
-        await runCheck()
+        await Promise.race([
+          runCheck(),
+          new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), opts.fetchTimeoutMs * 2)),
+        ])
       } catch (e) {
         console.error("[teamo-monitor] Ошибка проверки:", e)
       } finally {
