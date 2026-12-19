@@ -717,6 +717,29 @@ function Chart(props: {
     return [...new Set(out)].sort((a, b) => a - b)
   })
 
+  // Вертикальная сетка по цене: 1/2/5 в каждом десятичном порядке (…, 0.2, 0.5, 2, 5, …),
+  // чтобы между основными делениями были промежуточные линии.
+  const priceGrid = createMemo(() => {
+    const s = scale()
+    if (!s) return []
+    const span = s.logMax - s.logMin
+    const mults = span < 0.7 ? [1, 1.5, 2, 3, 4, 5, 6, 8] : [1, 2, 5]
+    const out: number[] = []
+    for (let e = Math.floor(s.logMin) - 1; e <= Math.ceil(s.logMax) + 1; e++) {
+      for (const mul of mults) {
+        const v = mul * Math.pow(10, e)
+        const lx = Math.log10(v)
+        if (lx < s.logMin - 1e-9 || lx > s.logMax + 1e-9) continue
+        const x = s.px(v)
+        if (x < PAD.l - 0.5 || x > W - PAD.r + 0.5) continue
+        out.push(v)
+      }
+    }
+    return [...new Set(out)].sort((a, b) => a - b)
+  })
+
+  const isLabeledPrice = (v: number) => priceTicks().some((t) => Math.abs(t - v) <= Math.abs(v) * 1e-6)
+
   const qTicks = createMemo(() => {
     const s = scale()
     if (!s) return []
@@ -872,6 +895,18 @@ function Chart(props: {
                   stroke-width="1"
                   style={{ cursor: dragging() ? "grabbing" : "grab" }}
                 />
+                <For each={priceGrid()}>
+                  {(v) => (
+                    <line
+                      x1={s().px(v)}
+                      y1={PAD.t}
+                      x2={s().px(v)}
+                      y2={H - PAD.b}
+                      stroke={isLabeledPrice(v) ? "#30303c" : "#262631"}
+                      stroke-width="0.5"
+                    />
+                  )}
+                </For>
                 <For each={qTicks()}>
                   {(q) => (
                     <g>
