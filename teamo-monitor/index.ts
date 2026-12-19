@@ -33,6 +33,8 @@ interface Price {
   available: boolean
   tiered: boolean // has context-tiered pricing
   tiers: ContextTier[]
+  outputModalities?: string[]
+  llm?: boolean // text-output LLM (false for image/video/structured models)
 }
 
 interface Snapshot {
@@ -59,18 +61,36 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
 
 // quality.json перечитывается при изменении mtime – правки подхватываются без
 // перезапуска OpenCode.
-let qualityCache: { fallback: number; scores: Record<string, number>; mtime: number } | null = null
+interface QualitySource {
+  name: string
+  url: string
+}
 
-function loadQuality(): { fallback: number; scores: Record<string, number> } {
+const DEFAULT_QUALITY_SOURCE: QualitySource = {
+  name: "Arena Agent Leaderboard",
+  url: "https://arena.ai/leaderboard/agent",
+}
+
+let qualityCache: { fallback: number; scores: Record<string, number>; source: QualitySource; mtime: number } | null = null
+
+function loadQuality(): { fallback: number; scores: Record<string, number>; source: QualitySource } {
   const path = join(__dirname, "quality.json")
   try {
     const mtime = statSync(path).mtimeMs
     if (!qualityCache || qualityCache.mtime !== mtime) {
-      const raw = JSON.parse(readFileSync(path, "utf8")) as { fallback?: number; scores?: Record<string, number> }
-      qualityCache = { fallback: raw.fallback ?? 70, scores: raw.scores ?? {}, mtime }
+      const raw = JSON.parse(readFileSync(path, "utf8")) as {
+        fallback?: number
+        scores?: Record<string, number>
+        source?: { name?: string; url?: string }
+      }
+      const source: QualitySource =
+        raw.source?.url && /^https?:\/\//.test(raw.source.url)
+          ? { name: raw.source.name?.trim() || DEFAULT_QUALITY_SOURCE.name, url: raw.source.url }
+          : DEFAULT_QUALITY_SOURCE
+      qualityCache = { fallback: raw.fallback ?? 70, scores: raw.scores ?? {}, source, mtime }
     }
   } catch {
-    qualityCache ??= { fallback: 70, scores: {}, mtime: 0 }
+    qualityCache ??= { fallback: 70, scores: {}, source: DEFAULT_QUALITY_SOURCE, mtime: 0 }
   }
   return qualityCache
 }
@@ -88,8 +108,22 @@ function detectUnit(context: string): Price["unit"] {
   if (c.includes("image")) return "image"
   if (c.includes("task")) return "task"
   if (c.includes("second")) return "second"
+  if (c.includes("not announced")) return "other"
   if (c === "per sec" || c === "-" || c === "") return "other"
   return "tokens"
+}
+
+const NON_TEXT_MODEL_RE =
+  /image|imagine|upscale|video|seedream|nano[\s_-]?banana|flux|imagen|dall-?e|midjourney|\bmj\b|^jev\b|sora|\bveo\b|kling|runway/i
+
+function isLlmModel(unit: Price["unit"], id: string, name: string, outputModalities?: string[]): boolean {
+  if (unit !== "tokens") return false
+  const out = (outputModalities ?? []).map((x) => x.toLowerCase())
+  if (out.length) {
+    if (out.some((x) => x === "image" || x === "video" || x === "audio")) return false
+    return out.includes("text")
+  }
+  return !NON_TEXT_MODEL_RE.test(id) && !NON_TEXT_MODEL_RE.test(name)
 }
 
 function formatCtx(tokens: number | null | undefined): string {
@@ -112,6 +146,7 @@ interface FlightModel {
   cost?: { input?: number; output?: number; cached_input?: number; cache_read?: number } | null
   list_cost?: { input?: number; output?: number } | null
   discount_rate?: number
+  output_modalities?: string[]
 }
 
 const flightObjectRe = /\{\\?"route_quotes\\?":/g
@@ -189,6 +224,8 @@ function makePrice(j: FlightModel, id: string, name: string, outputWeight: numbe
     available: value !== null,
     tiered: tiers.length > 0,
     tiers,
+    outputModalities: j.output_modalities ?? [],
+    llm: isLlmModel("tokens", id, name, j.output_modalities),
   }
 }
 
@@ -253,6 +290,8 @@ function parseTableRows(html: string, outputWeight: number): Price[] {
       available: !context.toLowerCase().includes("not announced") && value !== null,
       tiered: false,
       tiers: [],
+      outputModalities: [],
+      llm: isLlmModel(unit, modelID, name),
     })
   }
   return prices
@@ -544,6 +583,8 @@ export default Plugin.define({
         discount: p.discount,
         context: p.context,
         unit: p.unit,
+        llm: typeof p.llm === "boolean" ? p.llm : isLlmModel(p.unit, p.modelID, p.name, p.outputModalities),
+        outputModalities: p.outputModalities ?? [],
         tiered: p.tiered,
         tiers: p.tiers,
       }
@@ -553,17 +594,18 @@ export default Plugin.define({
       snapshot: async () => {
         const snapshots = await loadSnapshots()
         const last = snapshots.at(-1)
+        const qualitySource = loadQuality().source
         if (!last) {
           const prices = await fetchPricing(opts.fetchUrl, opts.outputWeight)
           await persistPrices(prices, false)
-          return { at: Date.now(), prices: prices.map(toWire) }
+          return { at: Date.now(), prices: prices.map(toWire), qualitySource }
         }
-        return { at: last.at, prices: last.prices.map(toWire) }
+        return { at: last.at, prices: last.prices.map(toWire), qualitySource }
       },
       refresh: async (_input, context) => {
         const prices = await fetchPricing(opts.fetchUrl, opts.outputWeight, context.signal)
         await persistPrices(prices, true)
-        return { at: Date.now(), prices: prices.map(toWire) }
+        return { at: Date.now(), prices: prices.map(toWire), qualitySource: loadQuality().source }
       },
       updateModels: async (_input, context) => {
         const prices = await fetchPricing(opts.fetchUrl, opts.outputWeight, context.signal)
@@ -589,11 +631,12 @@ export default Plugin.define({
       tieredPricing: async () => {
         const snapshots = await loadSnapshots()
         const last = snapshots.at(-1)
+        const qualitySource = loadQuality().source
         if (!last) {
           const prices = await fetchPricing(opts.fetchUrl, opts.outputWeight)
-          return { at: Date.now(), prices: prices.filter((p) => p.tiered).map(toWire) }
+          return { at: Date.now(), prices: prices.filter((p) => p.tiered).map(toWire), qualitySource }
         }
-        return { at: last.at, prices: last.prices.filter((p) => p.tiered).map(toWire) }
+        return { at: last.at, prices: last.prices.filter((p) => p.tiered).map(toWire), qualitySource }
       },
     })
 

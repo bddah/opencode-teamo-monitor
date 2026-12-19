@@ -15,13 +15,27 @@ export interface ModelWire {
   discount: number | null
   context: string
   unit: string
+  llm: boolean
+  outputModalities: string[]
   tiered: boolean
   tiers: Array<{ thresholdTokens: number | null; inputMultiplier: number; outputMultiplier: number }>
 }
 
+export interface QualitySource {
+  name: string
+  url: string
+}
+
+const qualitySourceSchema = {
+  type: "object",
+  properties: { name: { type: "string" }, url: { type: "string" } },
+  required: ["name", "url"],
+  additionalProperties: false,
+} as const
+
 const snapshotOutput = {
   type: "object",
-  properties: { at: { type: "number" }, prices: { type: "array" } },
+  properties: { at: { type: "number" }, prices: { type: "array" }, qualitySource: qualitySourceSchema },
   required: ["at", "prices"],
   additionalProperties: false,
 } as const

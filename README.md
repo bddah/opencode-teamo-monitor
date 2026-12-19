@@ -9,7 +9,8 @@ OpenCode V2 plugins for monitoring [TeamoRouter](https://teamorouter.com/#pricin
 - **Background monitoring**: fetches the price list from `teamorouter.com/models` every hour, keeps a snapshot history and records price changes (>5%), new and removed models.
 - **Context-tiered pricing**: the site marks models whose input/output prices are multiplied above a context-length threshold (e.g. GPT 6.3 Astra: base $1.28/$6.4 per 1M, above 272K tokens ×2 / ×1.5). The plugin parses tier data from the structured JSON embedded in the page (HTML table as fallback), records tier changes as separate events and can recompute prices for any context length.
 - **Agent tools** (`teamo` namespace): `best_value`, `prices`, `tiered`, `changes`, `status`.
-- **Pareto frontier GUI panel** in Desktop: X axis – price $/1M (log scale), Y axis – quality (0–100), the cyan line marks non-dominated models. Hovering any point shows the full model name and metrics; clicking opens a detail card that includes tier pricing.
+- **Pareto frontier GUI panel** in Desktop: X axis – price $/1M (log scale), Y axis – quality (0–100), the cyan line marks non-dominated models. Hovering any point shows the full model name and metrics; clicking opens a detail card (switches on every click, has a close button and a benchmark link next to the quality score). EN/RU language toggle is stored in `localStorage`.
+- **Filters**: "Text-only (LLM)" (on by default; hides image/video generation and structured-output models such as Nano Banana or Jev), "Long-context surcharge" (tiered models only), free models, provider and search.
 - **Buttons**: "Update models" (re-syncs the model list from the site + adds new models to the quality map) and "Refresh" (price update).
 - **RPC bridge** between the server and GUI parts (`snapshot` / `refresh` / `updateModels` / `tieredPricing`).
 
@@ -66,7 +67,7 @@ git clone <this-repo> ~/.config/opencode/plugins/opencode-teamo-monitor
 ## Price/quality metric
 
 - Prices come from the structured JSON embedded in the `teamorouter.com/models` page (fallback: the server-rendered HTML table).
-- Quality (0–100) comes from the editable `teamo-monitor/quality.json` map (seed values based on arena.ai/leaderboard/agent and model categories). Unknown models get the `fallback` score. Edits are picked up without a restart (mtime-based cache).
+- Quality (0–100) comes from the editable `teamo-monitor/quality.json` map (seed values based on arena.ai/leaderboard/agent and model categories). Unknown models get the `fallback` score. Edits are picked up without a restart (mtime-based cache). The `source` object in `quality.json` (`name` + `url`) defines the benchmark link shown next to the quality score in the detail card; change it if you maintain scores from another benchmark.
 - `value = quality / (input + outputWeight * output)` in USD per 1M tokens. Free models (price ≈ 0) are excluded from the top list by default.
 - A point on the Pareto frontier is a model that is not dominated by any other (no model has both quality ≥ and price ≤).
 
@@ -77,7 +78,7 @@ Some TeamoRouter models use stepped pricing: base prices apply below a token thr
 - List of tiered models: the `teamo.tiered` tool, optionally recomputed for your context length (`contextTokens`).
 - `teamo.best_value` and `teamo.prices` include a "Context tiers" column; `best_value` can recompute the whole top list for a given context.
 - Background monitoring records tier changes (added / removed / threshold or multipliers changed) as separate events in `teamo.changes` and `report.md`.
-- In the GUI: purple points labeled `×N`, a "Only context-tiered" checkbox and a tier list under the chart.
+- In the GUI: purple points labeled `×N`, a "Long-context surcharge" checkbox and a tier list under the chart.
 
 > arena.ai / lmarena.ai are behind Cloudflare (403), so quality scores are stored locally in `quality.json` and maintained manually.
 

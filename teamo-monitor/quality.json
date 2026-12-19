@@ -1,6 +1,10 @@
 {
-  "$comment": "Карта качества моделей (seed). Оценки по шкале 0–100. Отредактируйте под свой опыт или данные arena.ai/leaderboard/agent. Ключ = id модели (slug со страницы teamorouter.com/models) или имя модели.",
+  "$comment": "Карта качества моделей (seed). Оценки по шкале 0–100. Отредактируйте под свой опыт или данные бенчмарка из source. Ключ = id модели (slug со страницы teamorouter.com/models) или имя модели.",
   "fallback": 70,
+  "source": {
+    "name": "Arena Agent Leaderboard",
+    "url": "https://arena.ai/leaderboard/agent"
+  },
   "scores": {
     "claude-opus-5-5": 95,
     "claude-opus-5": 92,
@@ -104,6 +108,16 @@
     "gemini-omni-pro": 70,
     "gemini-krypton": 70,
     "seedream-5.5": 70,
-    "gestalt": 70
+    "gestalt": 70,
+    "minimax-m4": 70,
+    "step-5": 70,
+    "gpt-6.3": 70,
+    "gpt-6.3-astra": 70,
+    "gemini-nano-banana-3": 70,
+    "deepseek-flash-1214": 70,
+    "deepseek-flash-1214-free": 70,
+    "gemini-helium": 70,
+    "gemini-decision-2": 70,
+    "minimax-m4-highspeed": 70
   }
 }
