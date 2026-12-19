@@ -118,6 +118,13 @@
     "deepseek-flash-1214-free": 70,
     "gemini-helium": 70,
     "gemini-decision-2": 70,
-    "minimax-m4-highspeed": 70
+    "minimax-m4-highspeed": 70,
+    "gpt-6.3-astra (fast)": 70,
+    "gpt-6.2-astra (fast)": 70,
+    "gpt-6.2-sol (fast)": 70,
+    "gpt-6.1-sol (fast)": 70,
+    "gpt-6-sol (fast)": 70,
+    "gpt-6-astra (fast)": 70,
+    "gpt-5.6-sol (fast)": 70
   }
 }
