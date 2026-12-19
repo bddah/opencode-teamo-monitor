@@ -113,6 +113,11 @@ function detectUnit(context: string): Price["unit"] {
   return "tokens"
 }
 
+function normalizeProvider(raw: unknown): string {
+  const s = typeof raw === "string" ? raw.trim() : ""
+  return s && s !== "-" && s !== "—" ? s.toLowerCase() : "-"
+}
+
 const NON_TEXT_MODEL_RE =
   /image|imagine|upscale|video|seedream|nano[\s_-]?banana|flux|imagen|dall-?e|midjourney|\bmj\b|^jev\b|sora|\bveo\b|kling|runway/i
 
@@ -208,7 +213,7 @@ function makePrice(j: FlightModel, id: string, name: string, outputWeight: numbe
   return {
     modelID: id,
     name,
-    provider: j.owned_by ?? "-",
+    provider: normalizeProvider(j.owned_by),
     discount: typeof j.discount_rate === "number" ? Math.round((1 - j.discount_rate) * 100) : null,
     context: formatCtx(j.context_window),
     unit: "tokens",
@@ -274,7 +279,7 @@ function parseTableRows(html: string, outputWeight: number): Price[] {
     prices.push({
       modelID,
       name,
-      provider: providerM?.[1]?.trim() ?? "-",
+      provider: normalizeProvider(providerM?.[1]),
       discount,
       context,
       unit,
@@ -572,7 +577,7 @@ export default Plugin.define({
       return {
         modelID: p.modelID,
         name: p.name,
-        provider: p.provider,
+        provider: normalizeProvider(p.provider),
         quality: p.quality,
         input: p.input,
         output: p.output,

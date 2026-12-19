@@ -805,16 +805,37 @@ function ParetoPanel(props: { client: any }) {
     return !NON_TEXT_MODEL_RE.test(m.modelID) && !NON_TEXT_MODEL_RE.test(m.name)
   }
 
-  const providers = createMemo(() =>
-    [...new Set(models().filter((m) => !textOnly() || isTextModel(m)).map((m) => m.provider))].sort(),
-  )
+  const provKey = (p: string | undefined) => (p ?? "").trim().toLowerCase() || "-"
 
-  const visible = createMemo(() => {
+  // Все фильтры, кроме провайдера: от этого набора зависит и список провайдеров.
+  const base = createMemo(() => {
     let list = models()
     if (!showFree()) list = list.filter((m) => !((m.blended ?? 1) < 0.01))
     if (tieredOnly()) list = list.filter((m) => m.tiered)
     if (textOnly()) list = list.filter(isTextModel)
-    if (provider()) list = list.filter((m) => m.provider === provider())
+    return list
+  })
+
+  // В списке провайдеров – только те, у кого есть точки на графике
+  // (без пустых пунктов от неоценённых или неподходящих моделей).
+  const providers = createMemo(() =>
+    [
+      ...new Set(
+        base()
+          .filter((m) => m.unit === "tokens" && m.blended !== null && m.quality > 0)
+          .map((m) => provKey(m.provider)),
+      ),
+    ].sort(),
+  )
+
+  createEffect(() => {
+    const p = provider()
+    if (p && !providers().includes(p)) setProvider("")
+  })
+
+  const visible = createMemo(() => {
+    let list = base()
+    if (provider()) list = list.filter((m) => provKey(m.provider) === provider())
     const q = query().trim().toLowerCase()
     if (q) list = list.filter((m) => m.name.toLowerCase().includes(q))
     return list
