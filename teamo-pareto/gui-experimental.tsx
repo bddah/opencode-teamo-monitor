@@ -1,4 +1,4 @@
-import { For, createEffect, createMemo, createSignal, onMount, Show } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount } from "solid-js"
 import { Command, MenuItem, Panel, Plugin, Slot, type PanelTab } from "@opencode/plugin/gui"
 import { TeamoRpc, type ModelWire, type QualitySource } from "./rpc"
 
@@ -46,7 +46,7 @@ const STRINGS = {
     free: "Free-модели (цена ~0)",
     textOnly: "Только текстовые (LLM)",
     textOnlyTitle:
-      "Оставить модели с текстовым выводом: скрыть генерацию изображений/видео и структурированный вывод (Jev)",
+      "Неактивные модели с генерацией изображений/видео и структурированным выводом (Jev): остаются на графике серыми, без выбора",
     tieredOnly: "С надбавкой за длинный контекст",
     tieredOnlyTitle:
       "Модели, у которых цены входа/выхода свыше порога контекста умножаются (например ×2 свыше 272K токенов)",
@@ -88,6 +88,12 @@ const STRINGS = {
     pts: "очков",
     tierListTitle: (n: number) => `Тарифы по длине контекста (${n})`,
     tierListEmpty: "Нет моделей с контекстными тарифами.",
+    zoomIn: "Приблизить",
+    zoomOut: "Отдалить",
+    zoomReset: "Сбросить масштаб",
+    zoomHint: "Колесо мыши – масштаб, перетаскивание – сдвиг, двойной клик – сброс",
+    inactiveTitle: "Неактивные модели (без цены за 1M токенов)",
+    legendInactive: "неактивные (image / video / structured)",
   },
   en: {
     updateModels: "Update models",
@@ -104,7 +110,7 @@ const STRINGS = {
     free: "Free models (price ≈ 0)",
     textOnly: "Text-only (LLM)",
     textOnlyTitle:
-      "Keep models with text output only: hide image/video generation and structured output (Jev)",
+      "Inactive image/video-generation and structured-output (Jev) models: stay on the chart greyed out and unclickable",
     tieredOnly: "Long-context surcharge",
     tieredOnlyTitle:
       "Models whose input/output prices are multiplied above a context threshold (e.g. ×2 above 272K tokens)",
@@ -146,6 +152,12 @@ const STRINGS = {
     pts: "pts",
     tierListTitle: (n: number) => `Context-tiered pricing (${n})`,
     tierListEmpty: "No context-tiered models.",
+    zoomIn: "Zoom in",
+    zoomOut: "Zoom out",
+    zoomReset: "Reset zoom",
+    zoomHint: "Mouse wheel – zoom, drag – pan, double click – reset",
+    inactiveTitle: "Inactive models (no per-1M-token price)",
+    legendInactive: "inactive (image / video / structured)",
   },
 } as const
 
@@ -158,6 +170,13 @@ const DEFAULT_QUALITY_SOURCE: QualitySource = {
 
 const NON_TEXT_MODEL_RE =
   /image|imagine|upscale|video|seedream|nano[\s_-]?banana|flux|imagen|dall-?e|midjourney|\bmj\b|^jev\b|sora|\bveo\b|kling|runway/i
+
+// Активная (LLM) модель: признак llm с сервера, для старых снапшотов – по unit и имени/id.
+function isTextModel(m: ModelWire): boolean {
+  if (typeof m.llm === "boolean") return m.llm
+  if (m.unit && m.unit !== "tokens") return false
+  return !NON_TEXT_MODEL_RE.test(m.modelID) && !NON_TEXT_MODEL_RE.test(m.name)
+}
 
 // ---------------------------------------------------------------------------
 // Styles (scoped by tp- prefix)
@@ -212,8 +231,9 @@ const CSS = `
   transition-duration: 150ms;
   transition-timing-function: cubic-bezier(0.2, 0, 0, 1);
 }
-.tp-icon-btn:hover { background: rgba(255, 255, 255, 0.07); color: #e4e4e7; }
-.tp-icon-btn:active { scale: 0.96; }
+.tp-icon-btn:hover:not(:disabled) { background: rgba(255, 255, 255, 0.07); color: #e4e4e7; }
+.tp-icon-btn:active:not(:disabled) { scale: 0.96; }
+.tp-icon-btn:disabled { opacity: 0.4; cursor: default; }
 
 .tp-seg {
   display: inline-flex;
@@ -299,11 +319,25 @@ const CSS = `
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
 }
-.tp-chart {
-  padding: 6px 6px 2px;
-  border-radius: 12px;
-  background: #16161d;
-  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.07), 0 1px 2px rgba(0, 0, 0, 0.3);
+.tp-chart { min-width: 0; }
+.tp-chart-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 2px 4px;
+  min-height: 24px;
+}
+.tp-chart-hint { color: #6b7280; font-size: 11px; line-height: 1.3; }
+.tp-chip {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.05);
+  color: #8a8a95;
+  font-size: 11px;
+  line-height: 1.4;
+  cursor: default;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.05);
 }
 .tp-tier-box {
   margin-top: 10px;
@@ -436,55 +470,204 @@ const pointTitle = (m: ModelWire): string => {
 const W = 640
 const H = 460
 const PAD = { l: 64, r: 16, t: 24, b: 44 }
+const PLOT_W = W - PAD.l - PAD.r
+const PLOT_H = H - PAD.t - PAD.b
 
 interface ChartPoint {
   m: ModelWire
   x: number
   y: number
   frontier: boolean
+  inactive: boolean
 }
 
-function Chart(props: { models: ModelWire[]; frontier: ModelWire[]; selectedID: string | null; onSelect(id: string): void }) {
+interface ChartView {
+  logMin: number
+  logMax: number
+  qMin: number
+  qMax: number
+}
+
+function clampAxis(min: number, max: number, baseMin: number, baseMax: number, minSpan: number): [number, number] {
+  const baseSpan = baseMax - baseMin
+  const span = Math.min(Math.max(max - min, Math.min(minSpan, baseSpan)), baseSpan)
+  let lo = min
+  if (lo < baseMin) lo = baseMin
+  if (lo + span > baseMax) lo = baseMax - span
+  return [lo, lo + span]
+}
+
+function Chart(props: {
+  models: ModelWire[]
+  frontier: ModelWire[]
+  dimNonLlm: boolean
+  selectedID: string | null
+  onSelect(id: string): void
+}) {
   const [hover, setHover] = createSignal<{ m: ModelWire; x: number; y: number } | null>(null)
+  const [view, setView] = createSignal<ChartView | null>(null)
+  const [dragging, setDragging] = createSignal(false)
+  let svgEl: SVGSVGElement | undefined
   // На график попадают только токенные модели (ось X – $ за 1M токенов).
   const displayed = createMemo(() =>
     props.models.filter((m) => m.blended !== null && m.blended >= 0 && m.unit === "tokens" && m.quality > 0),
   )
   const frontierIDs = createMemo(() => new Set(props.frontier.map((m) => m.modelID)))
 
-  const scale = createMemo(() => {
+  // Смена набора моделей (фильтры, обновление цен) сбрасывает масштаб.
+  createEffect(
+    on(
+      () => props.models,
+      () => setView(null),
+      { defer: true },
+    ),
+  )
+
+  const bounds = createMemo(() => {
     const list = displayed()
     if (!list.length) return null
     const prices = list.map((m) => m.blended ?? 0).filter((v) => v > 0)
     const qMax = 100
     const qMin = Math.max(0, Math.floor(Math.min(...list.map((m) => m.quality)) / 10) * 10 - 10)
-    const pMin = prices.length ? Math.min(...prices) : 1
-    const pMax = prices.length ? Math.max(...prices) : 1
-    const logMin = Math.log10(pMin)
-    const logMax = Math.log10(pMax)
-    const span = logMax - logMin || 1
+    let logMin = prices.length ? Math.log10(Math.min(...prices)) : 0
+    let logMax = prices.length ? Math.log10(Math.max(...prices)) : 1
+    if (logMax - logMin < 0.5) {
+      const mid = (logMin + logMax) / 2
+      logMin = mid - 0.25
+      logMax = mid + 0.25
+    }
+    return { logMin, logMax, qMin, qMax }
+  })
+
+  const minSpanX = () => {
+    const b = bounds()
+    return b ? Math.max(0.05, (b.logMax - b.logMin) / 40) : 0.05
+  }
+  const minSpanY = () => {
+    const b = bounds()
+    return b ? Math.max(4, (b.qMax - b.qMin) / 25) : 4
+  }
+
+  const effView = createMemo<ChartView | null>(() => {
+    const b = bounds()
+    if (!b) return null
+    const v = view()
+    if (!v) return b
+    const [logMin, logMax] = clampAxis(v.logMin, v.logMax, b.logMin, b.logMax, minSpanX())
+    const [qMin, qMax] = clampAxis(v.qMin, v.qMax, b.qMin, b.qMax, minSpanY())
+    return { logMin, logMax, qMin, qMax }
+  })
+
+  const scale = createMemo(() => {
+    const v = effView()
+    const b = bounds()
+    if (!v || !b) return null
+    const spanX = v.logMax - v.logMin || 1
+    const spanY = v.qMax - v.qMin || 1
     return {
-      qMin,
-      qMax,
-      logMin,
-      logMax,
-      // Free-модели (цена ~0) рисуются в крайней левой позиции.
-      px: (price: number) =>
-        price > 0 ? PAD.l + ((Math.log10(price) - logMin) / span) * (W - PAD.l - PAD.r) : PAD.l,
-      py: (quality: number) => H - PAD.b - ((quality - qMin) / (qMax - qMin)) * (H - PAD.t - PAD.b),
+      ...v,
+      // Free-модели (цена ~0) привязаны к минимальной цене и едут вместе с зумом.
+      px: (price: number) => {
+        const lp = price > 0 ? Math.log10(price) : b.logMin
+        return PAD.l + ((lp - v.logMin) / spanX) * PLOT_W
+      },
+      py: (quality: number) => H - PAD.b - ((quality - v.qMin) / spanY) * PLOT_H,
+      logAt: (x: number) => v.logMin + ((x - PAD.l) / PLOT_W) * spanX,
+      qAt: (y: number) => v.qMin + ((H - PAD.b - y) / PLOT_H) * spanY,
     }
   })
+
+  const toViewBox = (clientX: number, clientY: number) => {
+    const r = svgEl!.getBoundingClientRect()
+    return { x: ((clientX - r.left) / r.width) * W, y: ((clientY - r.top) / r.height) * H }
+  }
+  const inPlot = (x: number, y: number) => x >= PAD.l && x <= W - PAD.r && y >= PAD.t && y <= H - PAD.b
+
+  const zoomAt = (factor: number, vx: number, vy: number) => {
+    const b = bounds()
+    const s = scale()
+    if (!b || !s) return
+    const fx = Math.min(1, Math.max(0, (vx - PAD.l) / PLOT_W))
+    const fy = Math.min(1, Math.max(0, (vy - PAD.t) / PLOT_H))
+    const logAt = s.logAt(vx)
+    const qAt = s.qAt(vy)
+    const spanX = Math.min(b.logMax - b.logMin, Math.max(minSpanX(), (s.logMax - s.logMin) * factor))
+    const spanY = Math.min(b.qMax - b.qMin, Math.max(minSpanY(), (s.qMax - s.qMin) * factor))
+    const [logMin, logMax] = clampAxis(logAt - fx * spanX, logAt - fx * spanX + spanX, b.logMin, b.logMax, minSpanX())
+    const [qMin, qMax] = clampAxis(qAt - (1 - fy) * spanY, qAt + fy * spanY, b.qMin, b.qMax, minSpanY())
+    setHover(null)
+    setView({ logMin, logMax, qMin, qMax })
+  }
+
+  const onWheel = (e: WheelEvent) => {
+    if (!svgEl || !scale()) return
+    const { x, y } = toViewBox(e.clientX, e.clientY)
+    // Колесо зумит только над областью построения; вне её прокручивает панель.
+    if (!inPlot(x, y)) return
+    e.preventDefault()
+    zoomAt(e.deltaY > 0 ? 1.15 : 1 / 1.15, x, y)
+  }
+
+  let dragStart: { cx: number; cy: number; v: ChartView } | null = null
+
+  const onPointerDown = (e: PointerEvent) => {
+    if (e.button !== 0 || !svgEl || !scale()) return
+    if ((e.target as Element | null)?.closest("[data-point]")) return
+    const { x, y } = toViewBox(e.clientX, e.clientY)
+    if (!inPlot(x, y)) return
+    const s = scale()!
+    dragStart = { cx: e.clientX, cy: e.clientY, v: { logMin: s.logMin, logMax: s.logMax, qMin: s.qMin, qMax: s.qMax } }
+    setDragging(true)
+    setHover(null)
+    svgEl.setPointerCapture(e.pointerId)
+  }
+
+  const onPointerMove = (e: PointerEvent) => {
+    if (!dragStart || !svgEl) return
+    const b = bounds()
+    if (!b) return
+    const r = svgEl.getBoundingClientRect()
+    const dx = ((e.clientX - dragStart.cx) / r.width) * W
+    const dy = ((e.clientY - dragStart.cy) / r.height) * H
+    const dLog = -(dx / PLOT_W) * (dragStart.v.logMax - dragStart.v.logMin)
+    const dQ = (dy / PLOT_H) * (dragStart.v.qMax - dragStart.v.qMin)
+    const [logMin, logMax] = clampAxis(dragStart.v.logMin + dLog, dragStart.v.logMax + dLog, b.logMin, b.logMax, minSpanX())
+    const [qMin, qMax] = clampAxis(dragStart.v.qMin + dQ, dragStart.v.qMax + dQ, b.qMin, b.qMax, minSpanY())
+    setView({ logMin, logMax, qMin, qMax })
+  }
+
+  const endDrag = (e: PointerEvent) => {
+    if (!dragStart) return
+    dragStart = null
+    setDragging(false)
+    if (svgEl?.hasPointerCapture(e.pointerId)) svgEl.releasePointerCapture(e.pointerId)
+  }
+
+  onCleanup(() => svgEl?.removeEventListener("wheel", onWheel))
+
+  const zoomBy = (factor: number) => zoomAt(factor, PAD.l + PLOT_W / 2, PAD.t + PLOT_H / 2)
 
   const points = createMemo<ChartPoint[]>(() => {
     const s = scale()
     if (!s) return []
     // Разводим совпадающие координаты, чтобы точки не лежали друг на друге.
     const groups = new Map<string, ChartPoint[]>()
-    const raw = displayed().map((m) => {
-      const x = s.px(m.blended ?? 0)
-      const y = s.py(m.quality)
-      return { m, x0: x, y0: y, frontier: frontierIDs().has(m.modelID) }
-    })
+    const raw = displayed()
+      .map((m) => {
+        const x = s.px(m.blended ?? 0)
+        const y = s.py(m.quality)
+        if (x < PAD.l - 60 || x > W - PAD.r + 60 || y < PAD.t - 30 || y > H - PAD.b + 30) return null
+        return {
+          m,
+          x0: x,
+          y0: y,
+          frontier: frontierIDs().has(m.modelID),
+          inactive: props.dimNonLlm && !isTextModel(m),
+        }
+      })
+      .filter((p): p is NonNullable<typeof p> => p !== null)
+    // Неактивные рисуем первыми, чтобы активные точки были поверх.
+    raw.sort((a, b) => Number(b.inactive) - Number(a.inactive))
     for (const p of raw) {
       const key = `${p.x0.toFixed(0)}:${p.y0.toFixed(0)}`
       const arr = groups.get(key) ?? []
@@ -497,7 +680,7 @@ function Chart(props: { models: ModelWire[]; frontier: ModelWire[]; selectedID: 
       arr.forEach((p, i) => {
         const dx = n > 1 ? (i - (n - 1) / 2) * 4 : 0
         const dy = n > 1 ? (i % 2 === 0 ? -3 : 3) : 0
-        out.push({ m: p.m, x: p.x0 + dx, y: p.y0 + dy, frontier: p.frontier })
+        out.push({ m: p.m, x: p.x0 + dx, y: p.y0 + dy, frontier: p.frontier, inactive: p.inactive })
       })
     }
     return out
@@ -518,16 +701,40 @@ function Chart(props: { models: ModelWire[]; frontier: ModelWire[]; selectedID: 
   const priceTicks = createMemo(() => {
     const s = scale()
     if (!s) return []
-    const ticks: number[] = []
-    for (let e = Math.ceil(s.logMin); e <= Math.floor(s.logMax); e++) {
-      const v = Math.pow(10, e)
-      if (s.px(v) > W - PAD.r + 1) break
-      ticks.push(v)
+    const span = s.logMax - s.logMin
+    const mults = span < 1.3 ? [1, 2, 5] : span < 2.5 ? [1, 2] : [1]
+    const out: number[] = []
+    for (let e = Math.floor(s.logMin) - 1; e <= Math.ceil(s.logMax) + 1; e++) {
+      for (const mul of mults) {
+        const v = mul * Math.pow(10, e)
+        const lx = Math.log10(v)
+        if (lx < s.logMin - 1e-9 || lx > s.logMax + 1e-9) continue
+        const x = s.px(v)
+        if (x < PAD.l - 1 || x > W - PAD.r + 1) continue
+        out.push(v)
+      }
     }
-    return ticks
+    return [...new Set(out)].sort((a, b) => a - b)
+  })
+
+  const qTicks = createMemo(() => {
+    const s = scale()
+    if (!s) return []
+    const span = s.qMax - s.qMin
+    const step = span > 60 ? 25 : span > 30 ? 10 : span > 14 ? 5 : span > 6 ? 2 : 1
+    const out: number[] = []
+    const start = Math.ceil((s.qMin - 1e-9) / step) * step
+    for (let q = start; q <= s.qMax + 1e-9; q += step) out.push(Math.round(q * 10) / 10)
+    return out
   })
 
   const hasFree = createMemo(() => displayed().some((m) => (m.blended ?? 1) <= 0))
+  const freeInView = () => {
+    const s = scale()
+    if (!s || !hasFree()) return false
+    const x = s.px(0)
+    return x >= PAD.l - 1 && x <= W - PAD.r + 1
+  }
 
   // Подписи фронтьера: каждая держится рядом со своей точкой. Если место
   // занято (другой подписью или точкой), пробуем соседние позиции, а не
@@ -551,6 +758,8 @@ function Chart(props: { models: ModelWire[]; frontier: ModelWire[]; selectedID: 
     for (const m of f) {
       const x = s.px(m.blended ?? 0)
       const y = s.py(m.quality)
+      // Точки вне текущей области просмотра не подписываем.
+      if (x < PAD.l - 2 || x > W - PAD.r + 2 || y < PAD.t - 2 || y > H - PAD.b + 2) continue
       const w = m.name.length * 5.8 + 2
       const h = 11
       const candidates: Array<{ x: number; y: number; anchor: "start" | "middle" | "end" }> = [
@@ -576,206 +785,294 @@ function Chart(props: { models: ModelWire[]; frontier: ModelWire[]; selectedID: 
 
   return (
     <div class="tp-chart">
+      <div class="tp-chart-bar">
+        <span class="tp-chart-hint">{L().zoomHint}</span>
+        <div style={{ display: "flex", gap: "2px", "margin-left": "auto" }}>
+          <button
+            type="button"
+            class="tp-icon-btn"
+            onClick={() => zoomBy(1 / 1.4)}
+            title={L().zoomIn}
+            aria-label={L().zoomIn}
+            disabled={!scale()}
+          >
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <path d="M6 2.5v7M2.5 6h7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            class="tp-icon-btn"
+            onClick={() => zoomBy(1.4)}
+            title={L().zoomOut}
+            aria-label={L().zoomOut}
+            disabled={!scale()}
+          >
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <path d="M2.5 6h7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            class="tp-icon-btn"
+            onClick={() => setView(null)}
+            title={L().zoomReset}
+            aria-label={L().zoomReset}
+            disabled={view() === null}
+          >
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <path
+                d="M2.5 6a3.5 3.5 0 1 0 1.1-2.55M2.5 2.5v2.2h2.2"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </button>
+        </div>
+      </div>
+
       <div style={{ position: "relative", width: "100%" }}>
-        <svg width="100%" viewBox={`0 0 ${W} ${H}`} role="img" aria-label={L().aria}>
+        <svg
+          ref={(el) => {
+            svgEl = el
+            el.addEventListener("wheel", onWheel, { passive: false })
+          }}
+          width="100%"
+          viewBox={`0 0 ${W} ${H}`}
+          role="img"
+          aria-label={L().aria}
+          style={{ display: "block", "touch-action": "none", cursor: dragging() ? "grabbing" : "default" }}
+          onPointerDown={onPointerDown}
+          onPointerMove={onPointerMove}
+          onPointerUp={endDrag}
+          onPointerCancel={endDrag}
+          onDblClick={(e) => {
+            if (!(e.target as Element | null)?.closest("[data-point]")) setView(null)
+          }}
+        >
+          <defs>
+            <clipPath id="tp-plot-clip">
+              <rect x={PAD.l} y={PAD.t} width={PLOT_W} height={PLOT_H} rx="6" />
+            </clipPath>
+          </defs>
+
           <Show when={scale()}>
             {(s) => (
               <g>
                 <rect
                   x={PAD.l}
                   y={PAD.t}
-                  width={W - PAD.l - PAD.r}
-                  height={H - PAD.t - PAD.b}
+                  width={PLOT_W}
+                  height={PLOT_H}
                   rx="6"
                   fill="#0f0f16"
                   stroke="rgba(255, 255, 255, 0.08)"
                   stroke-width="1"
+                  style={{ cursor: dragging() ? "grabbing" : "grab" }}
                 />
-                {[0, 25, 50, 75, 100].map((q) => (
-                  <g>
-                    <line x1={PAD.l} y1={s().py(q)} x2={W - PAD.r} y2={s().py(q)} stroke="#30303c" stroke-width="0.5" />
-                  <text x={PAD.l - 8} y={s().py(q) + 4} text-anchor="end" fill="#8a8a95" font-size="11">
-                    {q}
-                  </text>
-                </g>
-              ))}
-              <text x={PAD.l - 8} y={PAD.t - 6} text-anchor="end" fill="#8a8a95" font-size="11">
-                {L().qualityAxis}
-              </text>
-              <For each={priceTicks()}>
-                {(t) => (
-                  <g>
-                    <line x1={s().px(t)} y1={H - PAD.b} x2={s().px(t)} y2={H - PAD.b + 4} stroke="#3a3a45" />
-                    <text x={s().px(t)} y={H - PAD.b + 18} text-anchor="middle" fill="#8a8a95" font-size="10">
-                      {fmt(t)}
-                    </text>
-                  </g>
-                )}
-              </For>
-              <Show when={hasFree()}>
-                <text x={PAD.l} y={H - PAD.b + 18} text-anchor="middle" fill="#6b7280" font-size="10">
-                  Free
+                <For each={qTicks()}>
+                  {(q) => (
+                    <g>
+                      <line x1={PAD.l} y1={s().py(q)} x2={W - PAD.r} y2={s().py(q)} stroke="#30303c" stroke-width="0.5" />
+                      <text x={PAD.l - 8} y={s().py(q) + 4} text-anchor="end" fill="#8a8a95" font-size="11">
+                        {q}
+                      </text>
+                    </g>
+                  )}
+                </For>
+                <text x={PAD.l - 8} y={PAD.t - 6} text-anchor="end" fill="#8a8a95" font-size="11">
+                  {L().qualityAxis}
                 </text>
-              </Show>
-              <text x={(PAD.l + W - PAD.r) / 2} y={H - 4} text-anchor="middle" fill="#8a8a95" font-size="11">
-                {L().priceAxis}
-              </text>
-            </g>
-          )}
-        </Show>
-
-        <Show when={frontierPath()}>
-          <path d={frontierPath()} fill="none" stroke="#22d3ee" stroke-width="2" stroke-linejoin="round" opacity="0.9" />
-        </Show>
-
-        <For each={points()}>
-          {(p) => {
-            // Реактивный аксессор: цвет и радиус обновляются при смене selectedID.
-            const selected = () => props.selectedID === p.m.modelID
-            const color = () =>
-              selected()
-                ? "#f59e0b"
-                : p.frontier
-                  ? "#22d3ee"
-                  : (p.m.blended ?? 1) <= 0
-                    ? "#4b5563"
-                    : p.m.tiered
-                      ? "#a78bfa"
-                      : "#71717a"
-            const r = () => (selected() ? 7 : p.frontier ? 5 : 4)
-            return (
-              <g
-                ref={(el) => {
-                  el.addEventListener("click", () => props.onSelect(p.m.modelID))
-                  el.addEventListener("mouseenter", () => setHover({ m: p.m, x: p.x, y: p.y }))
-                  el.addEventListener("mouseleave", () => setHover(null))
-                }}
-                style={{ cursor: "pointer" }}
-              >
-                <title>{pointTitle(p.m)}</title>
-                <circle cx={p.x} cy={p.y} r={r() + 7} fill="transparent" style={{ "pointer-events": "all" }} />
-                <circle
-                  cx={p.x}
-                  cy={p.y}
-                  r={r()}
-                  fill={color()}
-                  stroke={p.frontier ? "#0f172a" : "none"}
-                  stroke-width="1"
-                  style={{ "pointer-events": "none" }}
-                />
-                <Show when={p.m.tiered}>
-                  <text
-                    x={p.x}
-                    y={p.y - 12}
-                    text-anchor="middle"
-                    fill={selected() ? "#f59e0b" : "#a78bfa"}
-                    font-size="8"
-                    style={{ "pointer-events": "none" }}
-                  >
-                    {`×${p.m.tiers?.[0]?.inputMultiplier ?? 1}`}
+                <For each={priceTicks()}>
+                  {(t) => (
+                    <g>
+                      <line x1={s().px(t)} y1={H - PAD.b} x2={s().px(t)} y2={H - PAD.b + 4} stroke="#3a3a45" />
+                      <text x={s().px(t)} y={H - PAD.b + 18} text-anchor="middle" fill="#8a8a95" font-size="10">
+                        {fmt(t)}
+                      </text>
+                    </g>
+                  )}
+                </For>
+                <Show when={freeInView()}>
+                  <text x={s().px(0)} y={H - PAD.b + 18} text-anchor="middle" fill="#6b7280" font-size="10">
+                    Free
                   </text>
                 </Show>
+                <text x={(PAD.l + W - PAD.r) / 2} y={H - 4} text-anchor="middle" fill="#8a8a95" font-size="11">
+                  {L().priceAxis}
+                </text>
               </g>
-            )
-          }}
-        </For>
+            )}
+          </Show>
 
-        <For each={frontierLabels()}>
-          {(l) => (
-            <text
-              x={l.x}
-              y={l.y}
-              text-anchor={l.anchor}
-              fill={props.selectedID === l.m.modelID ? "#f59e0b" : "#22d3ee"}
-              font-size="10"
-              style={{ "pointer-events": "none" }}
-            >
-              {l.m.name}
-            </text>
-          )}
-        </For>
-      </svg>
+          <g clip-path="url(#tp-plot-clip)">
+            <Show when={frontierPath()}>
+              <path d={frontierPath()} fill="none" stroke="#22d3ee" stroke-width="2" stroke-linejoin="round" opacity="0.9" />
+            </Show>
 
-      <Show when={!scale()}>
-        <div
-          style={{
-            position: "absolute",
-            inset: "0",
-            display: "flex",
-            "align-items": "center",
-            "justify-content": "center",
-            color: "#8a8a95",
-            "font-size": "12px",
-            "pointer-events": "none",
-          }}
-        >
-          {L().noModels}
-        </div>
-      </Show>
-
-      <Show when={hover()}>
-        {(h) => {
-          const m = h().m
-          const tiered = !!(m.tiers?.length)
-          const left = Math.min(58, Math.max(1, (h().x / W) * 100 + 2))
-          const top = Math.min(62, Math.max(2, (h().y / H) * 100 - 18))
-          return (
-            <div
-              style={{
-                position: "absolute",
-                left: `${left}%`,
-                top: `${top}%`,
-                "max-width": "240px",
-                "min-width": "150px",
-                padding: "8px 10px",
-                background: "#1e1e28",
-                border: `1px solid ${tiered ? "#a78bfa" : "#22d3ee"}`,
-                "border-radius": "8px",
-                color: "#e4e4e7",
-                "font-size": "12px",
-                "line-height": "1.45",
-                "font-variant-numeric": "tabular-nums",
-                "pointer-events": "none",
-                "box-shadow": "0 4px 16px rgba(0,0,0,0.5)",
-                "z-index": 10,
+            <For each={points()}>
+              {(p) => {
+                // Реактивный аксессор: цвет и радиус обновляются при смене selectedID.
+                const selected = () => props.selectedID === p.m.modelID
+                const color = () =>
+                  p.inactive
+                    ? "#4b5563"
+                    : selected()
+                      ? "#f59e0b"
+                      : p.frontier
+                        ? "#22d3ee"
+                        : (p.m.blended ?? 1) <= 0
+                          ? "#4b5563"
+                          : p.m.tiered
+                            ? "#a78bfa"
+                            : "#71717a"
+                const r = () => (p.inactive ? 3.5 : selected() ? 7 : p.frontier ? 5 : 4)
+                return (
+                  <g
+                    data-point={p.inactive ? undefined : "1"}
+                    ref={(el) => {
+                      if (p.inactive) return
+                      el.addEventListener("click", () => props.onSelect(p.m.modelID))
+                      el.addEventListener("mouseenter", () => setHover({ m: p.m, x: p.x, y: p.y }))
+                      el.addEventListener("mouseleave", () => setHover(null))
+                    }}
+                    style={{
+                      cursor: p.inactive ? "default" : "pointer",
+                      "pointer-events": p.inactive ? "none" : "auto",
+                    }}
+                  >
+                    <Show when={!p.inactive}>
+                      <title>{pointTitle(p.m)}</title>
+                      <circle cx={p.x} cy={p.y} r={r() + 7} fill="transparent" style={{ "pointer-events": "all" }} />
+                    </Show>
+                    <circle
+                      cx={p.x}
+                      cy={p.y}
+                      r={r()}
+                      fill={color()}
+                      opacity={p.inactive ? 0.4 : 1}
+                      stroke={p.frontier && !p.inactive ? "#0f172a" : "none"}
+                      stroke-width="1"
+                      style={{ "pointer-events": "none" }}
+                    />
+                    <Show when={p.m.tiered && !p.inactive}>
+                      <text
+                        x={p.x}
+                        y={p.y - 12}
+                        text-anchor="middle"
+                        fill={selected() ? "#f59e0b" : "#a78bfa"}
+                        font-size="8"
+                        style={{ "pointer-events": "none" }}
+                      >
+                        {`×${p.m.tiers?.[0]?.inputMultiplier ?? 1}`}
+                      </text>
+                    </Show>
+                  </g>
+                )
               }}
-            >
+            </For>
+          </g>
+
+          <For each={frontierLabels()}>
+            {(l) => (
+              <text
+                x={l.x}
+                y={l.y}
+                text-anchor={l.anchor}
+                fill={props.selectedID === l.m.modelID ? "#f59e0b" : "#22d3ee"}
+                font-size="10"
+                style={{ "pointer-events": "none" }}
+              >
+                {l.m.name}
+              </text>
+            )}
+          </For>
+        </svg>
+
+        <Show when={!scale()}>
+          <div
+            style={{
+              position: "absolute",
+              inset: "0",
+              display: "flex",
+              "align-items": "center",
+              "justify-content": "center",
+              color: "#8a8a95",
+              "font-size": "12px",
+              "pointer-events": "none",
+            }}
+          >
+            {L().noModels}
+          </div>
+        </Show>
+
+        <Show when={hover()}>
+          {(h) => {
+            const m = h().m
+            const tiered = !!(m.tiers?.length)
+            const left = Math.min(58, Math.max(1, (h().x / W) * 100 + 2))
+            const top = Math.min(62, Math.max(2, (h().y / H) * 100 - 18))
+            return (
               <div
                 style={{
-                  "font-weight": 600,
-                  color: tiered ? "#a78bfa" : "#22d3ee",
-                  "white-space": "normal",
-                  "word-break": "break-word",
+                  position: "absolute",
+                  left: `${left}%`,
+                  top: `${top}%`,
+                  "max-width": "240px",
+                  "min-width": "150px",
+                  padding: "8px 10px",
+                  background: "#1e1e28",
+                  border: `1px solid ${tiered ? "#a78bfa" : "#22d3ee"}`,
+                  "border-radius": "8px",
+                  color: "#e4e4e7",
+                  "font-size": "12px",
+                  "line-height": "1.45",
+                  "font-variant-numeric": "tabular-nums",
+                  "pointer-events": "none",
+                  "box-shadow": "0 4px 16px rgba(0,0,0,0.5)",
+                  "z-index": 10,
                 }}
               >
-                {m.name}
-              </div>
-              <div style={{ color: "#a1a1aa" }}>
-                {m.provider} · {L().context} {m.context}
-              </div>
-              <div>
-                {L().qualityCol} <b>{m.quality}</b>/100 · {L().priceCol}{" "}
-                <b>{(m.blended ?? 0) <= 0 ? L().freePrice : fmt(m.blended)}</b>
-                {(m.blended ?? 1) > 0 ? "/1M" : ""}
-              </div>
-              <div>
-                {L().valueCol} <b>{m.value?.toFixed(1) ?? "—"}</b> · {L().discountCol}{" "}
-                <b>{m.discount ?? "—"}%</b>
-              </div>
-              <Show when={tiered}>
-                <div style={{ color: "#a78bfa", "margin-top": "2px" }}>
-                  {L().tierLine}
-                  {tierLabel(m)}
+                <div
+                  style={{
+                    "font-weight": 600,
+                    color: tiered ? "#a78bfa" : "#22d3ee",
+                    "white-space": "normal",
+                    "word-break": "break-word",
+                  }}
+                >
+                  {m.name}
                 </div>
-              </Show>
-            </div>
-          )
-        }}
-      </Show>
+                <div style={{ color: "#a1a1aa" }}>
+                  {m.provider} · {L().context} {m.context}
+                </div>
+                <div>
+                  {L().qualityCol} <b>{m.quality}</b>/100 · {L().priceCol}{" "}
+                  <b>{(m.blended ?? 0) <= 0 ? L().freePrice : fmt(m.blended)}</b>
+                  {(m.blended ?? 1) > 0 ? "/1M" : ""}
+                </div>
+                <div>
+                  {L().valueCol} <b>{m.value?.toFixed(1) ?? "—"}</b> · {L().discountCol}{" "}
+                  <b>{m.discount ?? "—"}%</b>
+                </div>
+                <Show when={tiered}>
+                  <div style={{ color: "#a78bfa", "margin-top": "2px" }}>
+                    {L().tierLine}
+                    {tierLabel(m)}
+                  </div>
+                </Show>
+              </div>
+            )
+          }}
+        </Show>
       </div>
     </div>
   )
 }
+
+
 
 // ---------------------------------------------------------------------------
 // Panel view
@@ -798,21 +1095,15 @@ function ParetoPanel(props: { client: any }) {
 
   const qs = () => qualitySource() ?? DEFAULT_QUALITY_SOURCE
 
-  // Не-текстовые модели определяем по llm с сервера, а для старых снапшотов – по unit и имени/id.
-  const isTextModel = (m: ModelWire): boolean => {
-    if (typeof m.llm === "boolean") return m.llm
-    if (m.unit && m.unit !== "tokens") return false
-    return !NON_TEXT_MODEL_RE.test(m.modelID) && !NON_TEXT_MODEL_RE.test(m.name)
-  }
-
   const provKey = (p: string | undefined) => (p ?? "").trim().toLowerCase() || "-"
 
   // Все фильтры, кроме провайдера: от этого набора зависит и список провайдеров.
+  // Фильтр «Только текстовые (LLM)» ничего не скрывает: не-LLM модели остаются
+  // на графике, но становятся неактивными (серыми, без клика и подсказки).
   const base = createMemo(() => {
     let list = models()
     if (!showFree()) list = list.filter((m) => !((m.blended ?? 1) < 0.01))
     if (tieredOnly()) list = list.filter((m) => m.tiered)
-    if (textOnly()) list = list.filter(isTextModel)
     return list
   })
 
@@ -840,7 +1131,12 @@ function ParetoPanel(props: { client: any }) {
     if (q) list = list.filter((m) => m.name.toLowerCase().includes(q))
     return list
   })
-  const frontier = createMemo(() => paretoFrontier(visible()))
+  const frontier = createMemo(() => paretoFrontier(visible().filter(isTextModel)))
+  // Неактивные (не LLM) модели, которые не попадают на график: цена не за 1M токенов.
+  const inactiveUnplottable = createMemo(() =>
+    visible().filter((mm) => !isTextModel(mm) && !(mm.unit === "tokens" && mm.blended !== null && mm.quality > 0)),
+  )
+  const hasInactive = createMemo(() => visible().some((mm) => !isTextModel(mm)))
   const tieredCount = createMemo(() => models().filter((m) => m.tiered).length)
   const selected = createMemo(() => models().find((m) => m.modelID === selectedID()) ?? null)
   // Аксессор для карточки: все обращения реактивны, поэтому карточка
@@ -1022,6 +1318,12 @@ function ParetoPanel(props: { client: any }) {
           <span style={{ color: "#4b5563" }}>●</span>
           {L().legendFree}
         </span>
+        <Show when={textOnly() && hasInactive()}>
+          <span style={{ display: "inline-flex", "align-items": "center", gap: "4px" }}>
+            <span style={{ color: "#4b5563", opacity: 0.6 }}>●</span>
+            {L().legendInactive}
+          </span>
+        </Show>
       </div>
 
       <Show when={error()}>
@@ -1036,7 +1338,13 @@ function ParetoPanel(props: { client: any }) {
         </div>
       </Show>
 
-      <Chart models={visible()} frontier={frontier()} selectedID={selectedID()} onSelect={setSelectedID} />
+      <Chart
+        models={visible()}
+        frontier={frontier()}
+        dimNonLlm={textOnly()}
+        selectedID={selectedID()}
+        onSelect={setSelectedID}
+      />
 
       <Show when={selected()}>
         <section ref={cardRef} class="tp-card" style={{ "border-color": m().tiered ? "#a78bfa" : "#22d3ee" }}>
@@ -1137,8 +1445,7 @@ function ParetoPanel(props: { client: any }) {
       </details>
 
       <details style={{ "margin-top": "2px" }}>
-        <summary class="tp-summary">{L().tierListTitle(tieredCount())}</summary>
-        <div style={{ "margin-top": "6px", display: "flex", "flex-direction": "column", gap: "4px", "font-size": "12px" }}>
+        <summary class="tp-summary">{L().tierListTitle(tieredCount())}</summary>        <div style={{ "margin-top": "6px", display: "flex", "flex-direction": "column", gap: "4px", "font-size": "12px" }}>
           <Show when={tieredCount() === 0}>
             <span class="tp-muted">{L().tierListEmpty}</span>
           </Show>
@@ -1161,6 +1468,26 @@ function ParetoPanel(props: { client: any }) {
           </For>
         </div>
       </details>
+
+      <Show when={inactiveUnplottable().length > 0}>
+        <details style={{ "margin-top": "2px" }}>
+          <summary class="tp-summary">
+            {L().inactiveTitle} {inactiveUnplottable().length}
+          </summary>
+          <div style={{ "margin-top": "6px", display: "flex", "flex-direction": "column", gap: "4px", "font-size": "12px" }}>
+            <For each={[...inactiveUnplottable()].sort((a, b) => a.name.localeCompare(b.name))}>
+              {(im) => (
+                <div style={{ display: "flex", gap: "6px", "flex-wrap": "wrap", "align-items": "baseline", color: "#71717a" }}>
+                  <span>{im.name}</span>
+                  <span class="tp-muted tp-num">
+                    {im.provider} · {im.unit}
+                  </span>
+                </div>
+              )}
+            </For>
+          </div>
+        </details>
+      </Show>
     </div>
   )
 }
