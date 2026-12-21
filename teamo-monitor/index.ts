@@ -46,11 +46,16 @@ interface Change {
   at: number
   modelID: string
   name: string
-  field: "input" | "output" | "new" | "removed" | "tier"
+  field: "input" | "output" | "new" | "removed" | "tier" | "discount"
   before: number | null
   after: number | null
-  pct: number | null
+  pct: number | null // для discount – изменение в процентных пунктах
   note: string
+}
+
+// Скидка 0 или отрицательная (наценка, discount_rate > 1) считаются отсутствием скидки.
+function normDiscount(d: number | null | undefined): number | null {
+  return typeof d === "number" && d > 0 ? d : null
 }
 
 // ---------------------------------------------------------------------------
@@ -432,7 +437,7 @@ export default Plugin.define({
   async setup(ctx) {
     const opts = {
       fetchUrl: "https://teamorouter.com/models",
-      intervalMinutes: 60,
+      intervalMinutes: 20,
       changeThresholdPct: 5, // report changes beyond this %
       outputWeight: 1, // value = quality / (input + outputWeight*output)
       defaultLimit: 10,
@@ -440,6 +445,7 @@ export default Plugin.define({
       minQuality: 0,
       excludeFree: true,
       maxSnapshots: 200,
+      maxChanges: 200,
       fetchTimeoutMs: 15000,
       notify: "log", // "log" | "file" | "off" — how significant changes are reported
       ...(ctx.options as Record<string, unknown>),
@@ -453,6 +459,7 @@ export default Plugin.define({
       minQuality: number
       excludeFree: boolean
       maxSnapshots: number
+      maxChanges: number
       fetchTimeoutMs: number
       notify: "log" | "file" | "off"
     }
@@ -514,6 +521,19 @@ export default Plugin.define({
                 : `изменились: было ${tierNote(old) || "—"} → стало ${tierNote(p) || "—"}`
             changes.push({ at: now, modelID: p.modelID, name: p.name, field: "tier", before: null, after: null, pct: null, note: `${p.name}: тарифы по контексту ${label}` })
           }
+          // Скидки: отслеживаем каждое изменение в п.п. (порог не применяется).
+          const discBefore = normDiscount(old.discount)
+          const discAfter = normDiscount(p.discount)
+          if (discBefore !== discAfter) {
+            if (discBefore === null) {
+              changes.push({ at: now, modelID: p.modelID, name: p.name, field: "discount", before: null, after: discAfter, pct: null, note: `${p.name}: появилась скидка ${discAfter}%` })
+            } else if (discAfter === null) {
+              changes.push({ at: now, modelID: p.modelID, name: p.name, field: "discount", before: discBefore, after: null, pct: null, note: `${p.name}: скидка исчезла (была ${discBefore}%)` })
+            } else {
+              const delta = Math.round((discAfter - discBefore) * 10) / 10
+              changes.push({ at: now, modelID: p.modelID, name: p.name, field: "discount", before: discBefore, after: discAfter, pct: delta, note: `${p.name}: скидка ${discBefore}% → ${discAfter}% (${delta >= 0 ? "+" : ""}${delta} п.п.)` })
+            }
+          }
         }
         for (const old of prev.prices) {
           if (!prices.some((p) => p.modelID === old.modelID)) {
@@ -541,7 +561,7 @@ export default Plugin.define({
         if (changes.length) {
           const all = await loadChanges()
           all.push(...changes)
-          await ctx.storage.set(changeKey, all.slice(-200))
+          await ctx.storage.set(changeKey, all.slice(-opts.maxChanges))
           if (opts.notify !== "off") {
             for (const c of changes) console.log(`[teamo-monitor] ${c.note}`)
             if (opts.notify === "file" || opts.notify === "log") {
@@ -570,6 +590,17 @@ export default Plugin.define({
       parts.push("")
       parts.push("## Топ по цене/качеству (качество / $ за 1M вход+выход)")
       parts.push(formatValueTable(top))
+      parts.push("")
+      const discounted = prices
+        .filter((p) => normDiscount(p.discount) !== null)
+        .sort((a, b) => (normDiscount(b.discount) ?? 0) - (normDiscount(a.discount) ?? 0))
+      parts.push(`## Скидки (${discounted.length} моделей)`)
+      if (discounted.length) {
+        parts.push("| Модель | Провайдер | Скидка | In $/1M | Out $/1M |", "|---|---|---|---|---|")
+        for (const p of discounted) parts.push(`| ${p.name} | ${p.provider} | ${p.discount}% | ${money(p.input)} | ${money(p.output)} |`)
+      } else {
+        parts.push("- Моделей со скидкой нет")
+      }
       parts.push("")
       parts.push("## Последние изменения")
       if (changes.length) {
@@ -792,46 +823,151 @@ export default Plugin.define({
 
       editor.add({
         ...toolBase,
+        name: "discounts",
+        description:
+          "Показать текущие скидки TeamoRouter (отсортированы по размеру скидки), как они изменились за последние часы (было / лучшая), и последние события по скидкам. Использует последний снапшот фонового мониторинга.",
+        input: {
+          type: "object",
+          properties: {
+            query: { type: "string", description: "Подстрока в имени модели" },
+            provider: { type: "string", description: "Фильтр по провайдеру" },
+            minDiscount: { type: "number", description: "Минимальная скидка в % (например 50)" },
+            sinceHours: { type: "number", description: "Окно истории в часах (по умолчанию 24)" },
+            limit: { type: "number", description: "Максимум строк (по умолчанию 20)" },
+          },
+          additionalProperties: false,
+        },
+        execute: async (input) => {
+          let snapshots = await loadSnapshots()
+          let last = snapshots.at(-1)
+          if (!last) {
+            const prices = await fetchPricing(opts.fetchUrl, opts.outputWeight)
+            await persistPrices(prices, false)
+            snapshots = await loadSnapshots()
+            last = snapshots.at(-1) ?? { at: Date.now(), prices }
+          }
+          const sinceHours = typeof input?.sinceHours === "number" && input.sinceHours > 0 ? input.sinceHours : 24
+          const windowStart = Date.now() - sinceHours * 3600_000
+          let hist = snapshots.filter((s) => s.at >= windowStart)
+          if (!hist.includes(last)) hist = [...hist, last]
+
+          const best = new Map<string, number>()
+          for (const s of hist) {
+            for (const p of s.prices) {
+              const d = normDiscount(p.discount)
+              if (d === null) continue
+              const cur = best.get(p.modelID)
+              if (cur === undefined || d > cur) best.set(p.modelID, d)
+            }
+          }
+          const first = new Map((hist[0]?.prices ?? []).map((p) => [p.modelID, p]))
+
+          const q = input?.query ? String(input.query).toLowerCase() : ""
+          const prov = input?.provider ? normalizeProvider(input.provider) : ""
+          const current = last.prices.filter(
+            (p) =>
+              normDiscount(p.discount) !== null &&
+              (!q || p.name.toLowerCase().includes(q) || p.modelID.toLowerCase().includes(q)) &&
+              (!prov || normalizeProvider(p.provider) === prov),
+          )
+          const minDiscount = typeof input?.minDiscount === "number" ? input.minDiscount : null
+          const rows = (minDiscount !== null ? current.filter((p) => (normDiscount(p.discount) ?? 0) >= minDiscount) : current)
+            .slice()
+            .sort((a, b) => (normDiscount(b.discount) ?? 0) - (normDiscount(a.discount) ?? 0) || a.name.localeCompare(b.name))
+            .slice(0, input?.limit ?? 20)
+
+          const pct = (v: number | null | undefined) => (v === null || v === undefined ? "—" : `${v}%`)
+          const lines = [
+            `| Модель | Провайдер | Скидка | Было (${sinceHours}ч назад) | Лучшая (${sinceHours}ч) | In $/1M | Out $/1M | Quality |`,
+            "|---|---|---|---|---|---|---|---|",
+          ]
+          for (const p of rows) {
+            const old = first.get(p.modelID)
+            lines.push(
+              `| ${p.name} | ${p.provider} | ${pct(normDiscount(p.discount))} | ${pct(normDiscount(old?.discount))} | ${pct(best.get(p.modelID) ?? null)} | ${money(p.input)} | ${money(p.output)} | ${p.quality} |`,
+            )
+          }
+
+          const changes = await loadChanges()
+          const discChanges = changes.filter((c) => {
+            if (c.field !== "discount" || c.at < windowStart) return false
+            if (q && !c.name.toLowerCase().includes(q) && !c.modelID.toLowerCase().includes(q)) return false
+            if (prov) {
+              const cur = last.prices.find((x) => x.modelID === c.modelID)
+              if (!cur || normalizeProvider(cur.provider) !== prov) return false
+            }
+            return true
+          })
+
+          const parts: string[] = []
+          parts.push(
+            `Скидки TeamoRouter на ${new Date(last.at).toLocaleString("ru-RU")}: моделей со скидкой: ${current.length} из ${last.prices.length}${minDiscount !== null ? ` (показаны от ${minDiscount}%)` : ""}`,
+          )
+          parts.push("")
+          parts.push(rows.length ? lines.join("\n") : "Моделей со скидкой не найдено.")
+          parts.push("")
+          parts.push(`Последние изменения скидок за ${sinceHours} ч:`)
+          if (discChanges.length) {
+            for (const c of discChanges.slice(-30)) parts.push(`- ${new Date(c.at).toLocaleString("ru-RU")} – ${c.note}`)
+          } else {
+            parts.push("- Изменений скидок нет")
+          }
+          return { content: parts.join("\n") }
+        },
+      })
+
+      editor.add({
+        ...toolBase,
         name: "changes",
-        description: "Показать последние значимые изменения цен TeamoRouter (включая тарифы по длине контекста), обнаруженные фоновым мониторингом.",
+        description: "Показать последние изменения цен и скидок TeamoRouter (включая тарифы по длине контекста и новые/исчезнувшие модели), обнаруженные фоновым мониторингом.",
         input: {
           type: "object",
           properties: {
             limit: { type: "number", description: "Сколько изменений показать (по умолчанию 30)" },
+            type: { type: "string", enum: ["all", "price", "discount"], description: "Тип изменений: all – все, price – цены/тарифы/модели, discount – только скидки (по умолчанию all)" },
           },
           additionalProperties: false,
         },
         execute: async (input) => {
           const changes = await loadChanges()
-          const recent = changes.slice(-(input?.limit ?? 30))
+          const type = input?.type ?? "all"
+          const filtered =
+            type === "discount" ? changes.filter((c) => c.field === "discount") : type === "price" ? changes.filter((c) => c.field !== "discount") : changes
+          const recent = filtered.slice(-(input?.limit ?? 30))
           if (!recent.length) return { content: "Изменений ещё не зафиксировано." }
           const lines = recent.map((c) => `- ${new Date(c.at).toLocaleString("ru-RU")} – ${c.note}`)
-          return { content: `Последние изменения цен TeamoRouter:\n\n${lines.join("\n")}` }
+          return { content: `Последние изменения TeamoRouter:\n\n${lines.join("\n")}` }
         },
       })
 
       editor.add({
         ...toolBase,
         name: "status",
-        description: "Статус мониторинга: время последней проверки, число снапшотов, путь к отчёту.",
+        description: "Статус мониторинга: время последней проверки, интервал, число снапшотов, статистика скидок, путь к отчёту.",
         input: { type: "object", properties: {}, additionalProperties: false },
         execute: async () => {
           const snapshots = await loadSnapshots()
           const last = snapshots.at(-1)
           const changes = await loadChanges()
           const lastAt = last ? new Date(last.at).toLocaleString("ru-RU") : "—"
+          const total = last ? last.prices.length : 0
           const available = last ? last.prices.filter((p) => p.available).length : 0
           const tiered = last ? last.prices.filter((p) => p.tiered).length : 0
+          const discounted = last ? last.prices.filter((p) => normDiscount(p.discount) !== null).length : 0
+          const discEvents = changes.filter((c) => c.field === "discount")
+          const lastDisc = discEvents.at(-1)
           return {
             content: [
               `Плагин teamo-monitor (глобально)`,
               `Источник: ${opts.fetchUrl}`,
               `Последняя проверка: ${lastAt}`,
+              `Интервал проверки: ${opts.intervalMinutes} мин`,
               `Снапшотов в истории: ${snapshots.length} (лимит ${opts.maxSnapshots})`,
               `Доступных моделей: ${available} (с тарифами по контексту: ${tiered})`,
-              `Зафиксировано изменений: ${changes.length}`,
+              `Скидки: моделей со скидкой ${discounted} из ${total}, событий по скидкам: ${discEvents.length}`,
+              `Последнее изменение скидки: ${lastDisc ? `${new Date(lastDisc.at).toLocaleString("ru-RU")} – ${lastDisc.note}` : "—"}`,
+              `Зафиксировано изменений: ${changes.length} (лимит ${opts.maxChanges})`,
               `Отчёт: ${reportPath}`,
-              `Интервал проверки: ${opts.intervalMinutes} мин`,
             ].join("\n"),
           }
         },

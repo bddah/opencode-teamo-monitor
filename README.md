@@ -6,9 +6,10 @@ OpenCode V2 plugins for monitoring [TeamoRouter](https://teamorouter.com/#pricin
 
 ## Features
 
-- **Background monitoring**: fetches the price list from `teamorouter.com/models` every hour, keeps a snapshot history and records price changes (>5%), new and removed models.
+- **Background monitoring**: fetches the price list from `teamorouter.com/models` every 20 minutes, keeps a snapshot history and records price changes (>5%), new and removed models.
+- **Discount tracking**: every poll also compares the discount of each model with the previous snapshot and records every change as an event (`discount` field in `teamo.changes`, `report.md`, `teamo.status`): percentage change (e.g. `89% → 80% (-9 п.п.)`), discount appeared or disappeared. The `teamo.discounts` tool lists current discounts sorted by size with the value at the start of the window and the best discount over the last N hours (default 24) plus recent discount changes.
 - **Context-tiered pricing**: the site marks models whose input/output prices are multiplied above a context-length threshold (e.g. GPT 6.3 Astra: base $1.28/$6.4 per 1M, above 272K tokens ×2 / ×1.5). The plugin parses tier data from the structured JSON embedded in the page (HTML table as fallback), records tier changes as separate events and can recompute prices for any context length.
-- **Agent tools** (`teamo` namespace): `best_value`, `prices`, `tiered`, `changes`, `status`.
+- **Agent tools** (`teamo` namespace): `best_value`, `prices`, `tiered`, `discounts`, `changes`, `status`.
 - **Pareto frontier GUI panel** in Desktop: X axis – price $/1M (log scale), Y axis – quality (0–100), the cyan line marks non-dominated models. Hovering any point shows the full model name and metrics; clicking opens a detail card (switches on every click, has a close button and a benchmark link next to the quality score). EN/RU language toggle is stored in the plugin Store.
 - **Filters**: "Text-only (LLM)" (on by default; image/video-generation and structured-output models such as Nano Banana or Jev stay on the chart but become inactive – greyed out, without hover or click), "Long-context surcharge" (tiered models only), free models, provider and search. Per-image / per-task models that have no per-1M-token price are listed in a separate "Inactive models" section.
 - **Chart navigation**: mouse wheel over the plot zooms, drag pans, the reset button returns to the full view; +/− buttons in the chart bar zoom around the center. The chart itself has no background card – only the plot area is tinted.
@@ -47,11 +48,12 @@ git clone <this-repo> ~/.config/opencode/plugins/opencode-teamo-monitor
     {
       "package": "./plugins/opencode-teamo-monitor/teamo-monitor",
       "options": {
-        "intervalMinutes": 60,
+        "intervalMinutes": 20,
         "changeThresholdPct": 5,
         "defaultLimit": 10,
         "excludeFree": true,
         "maxSnapshots": 200,
+        "maxChanges": 200,
         "fetchTimeoutMs": 15000,
         "notify": "file"
       }
@@ -82,6 +84,17 @@ Some TeamoRouter models use stepped pricing: base prices apply below a token thr
 - In the GUI: purple-ringed points for tiered models, a "Long-context surcharge" checkbox and a tier list under the chart.
 
 > arena.ai / lmarena.ai are behind Cloudflare (403), so quality scores are stored locally in `quality.json` and maintained manually.
+
+## Discounts
+
+TeamoRouter prices many models below list price; the page exposes the current `discount_rate` (the fraction of list price paid), and the plugin converts it to a discount percentage: `Math.round((1 - discount_rate) * 100)`. A zero or negative value (surcharge) is treated as "no discount".
+
+- Background monitoring compares discounts on every poll (every 20 minutes by default) and records every change as a separate event – any change counts, there is no 5% threshold for discounts: `Model: скидка 89% → 80% (-9 п.п.)`, `Model: появилась скидка 89%`, `Model: скидка исчезла (была 80%)`.
+- `teamo.discounts` – current discounts sorted by size (filters: `query`, `provider`, `minDiscount`, `limit`), the discount at the start of the history window and the best discount over the last `sinceHours` hours (default 24), plus recent discount changes.
+- `teamo.changes` accepts `type: "discount" | "price" | "all"` to show only discount events (or only price/tier/model events).
+- `teamo.status` shows how many models have a discount and the last discount change; `report.md` gets a "Скидки" section.
+- The GUI shows the discount in the hover tooltip and in the model detail card.
+- With `maxSnapshots: 200` and a 20-minute interval the history covers about 2.8 days; raise `maxSnapshots` if you need a longer window for the "since hours" comparison. At 20-minute polls one snapshot takes about 30 KB.
 
 ## Developing the GUI
 
