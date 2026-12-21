@@ -13,7 +13,7 @@ OpenCode V2 plugins for monitoring [TeamoRouter](https://teamorouter.com/#pricin
 - **Pareto frontier GUI panel** in Desktop: X axis – price $/1M (log scale), Y axis – quality (0–100), the cyan line marks non-dominated models. Hovering any point shows the full model name and metrics; clicking opens a detail card (switches on every click, has a close button and a benchmark link next to the quality score). EN/RU language toggle is stored in the plugin Store.
 - **Filters**: "Text-only (LLM)" (on by default; image/video-generation and structured-output models such as Nano Banana or Jev stay on the chart but become inactive – greyed out, without hover or click), "Long-context surcharge" (tiered models only), free models, provider and search. Per-image / per-task models that have no per-1M-token price are listed in a separate "Inactive models" section.
 - **Chart navigation**: mouse wheel over the plot zooms, drag pans, the reset button returns to the full view; +/− buttons in the chart bar zoom around the center. The chart itself has no background card – only the plot area is tinted.
-- **Buttons**: "Check updates" (compares the installed version with the GitHub repository), "Update models" (re-syncs the model list from the site + adds new models to the quality map) and "Refresh" (price update). The plugin version (`v1.2.0`) is shown next to the panel title.
+- **Panel actions** (separated by meaning and place): in the data block under the header, next to the snapshot line – "Refresh prices" (prices only) and "Sync models" (re-reads the model list from the site and adds new models to the quality map); in the panel footer, next to the version badge (`v1.2.0`) – "Check plugin updates" (compares the installed version with the GitHub repository).
 - **RPC bridge** between the server and GUI parts (`snapshot` / `refresh` / `updateModels` / `tieredPricing` / `checkUpdate`).
 
 ## Structure
@@ -101,7 +101,7 @@ TeamoRouter prices many models below list price; the page exposes the current `d
 The plugin has a single product version, kept in sync in three places: `teamo-monitor/package.json`, `teamo-pareto/package.json` and `teamo-pareto/gui/plugin.toml`. Bump all three in one commit for a release.
 
 - The server part reads its version from `teamo-monitor/package.json` (fallback constant in `index.ts`) and returns it as `version` in the `snapshot`, `refresh`, `tieredPricing` and `checkUpdate` RPC responses; `teamo.status` prints it too.
-- The GUI shows the version next to the panel title (`v1.2.0`) and adds a "Check updates" button to the header.
+- The GUI shows the version in the panel footer (`v1.2.0`) next to the "Check plugin updates" button; the data actions "Refresh prices" and "Sync models" sit under the header next to the snapshot line.
 - Pressing it calls the `checkUpdate` RPC: the server fetches `teamo-monitor/package.json` from `main` on GitHub (`raw.githubusercontent.com`, the `updateUrl` option) with the `fetchTimeoutMs` timeout, compares the versions numerically (`1.10.0 > 1.2.0`) and answers `{ current, latest, updateAvailable, url, checkedAt, error }`. Network, HTTP or parse errors come back in `error` and are shown in the panel instead of being thrown.
 - The result banner either confirms that the installed version is up to date or announces the new version with a link to the repository. Installing the update is manual: `git pull` in the plugin checkout (or extract a fresh `opencode-teamo-monitor.zip`), then restart OpenCode Desktop.
 

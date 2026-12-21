@@ -51,12 +51,12 @@ type Lang = "en" | "ru"
 
 const STRINGS = {
   ru: {
-    updateModels: "Обновить модели",
-    updateModelsTitle: "Перечитать список моделей с teamorouter.com",
-    refresh: "Обновить",
-    refreshTitle: "Обновить цены",
-    checkUpdates: "Проверить обновления",
-    checkUpdatesTitle: "Проверить на GitHub, вышла ли новая версия плагина",
+    updateModels: "Синхронизировать модели",
+    updateModelsTitle: "Перечитать список моделей с teamorouter.com; новые модели получат базовую оценку качества в quality.json",
+    refresh: "Обновить цены",
+    refreshTitle: "Загрузить свежие цены с teamorouter.com",
+    checkUpdates: "Проверить обновления плагина",
+    checkUpdatesTitle: "Сверить установленную версию плагина с репозиторием на GitHub",
     upToDate: (v: string) => `Установлена последняя версия плагина: v${v}`,
     updateAvailable: (latest: string, current: string) =>
       `Доступна новая версия плагина: v${latest} (установлена v${current}). Скачайте обновление из репозитория:`,
@@ -122,12 +122,13 @@ const STRINGS = {
     legendInactive: "неактивные (image / video / structured)",
   },
   en: {
-    updateModels: "Update models",
-    updateModelsTitle: "Re-read the model list from teamorouter.com",
-    refresh: "Refresh",
-    refreshTitle: "Refresh prices",
-    checkUpdates: "Check updates",
-    checkUpdatesTitle: "Check GitHub for a newer plugin version",
+    updateModels: "Sync models",
+    updateModelsTitle:
+      "Re-read the model list from teamorouter.com; new models get a base quality score in quality.json",
+    refresh: "Refresh prices",
+    refreshTitle: "Fetch fresh prices from teamorouter.com",
+    checkUpdates: "Check plugin updates",
+    checkUpdatesTitle: "Compare the installed plugin version with the GitHub repository",
     upToDate: (v: string) => `You have the latest plugin version: v${v}`,
     updateAvailable: (latest: string, current: string) =>
       `A new plugin version is available: v${latest} (installed v${current}). Download the update from the repository:`,
@@ -1039,53 +1040,58 @@ export default plugin.defineWindow((ctx) => {
 
     const children: UiNode[] = []
 
-    // Header
-    const header: UiNode[] = [ui.text("TeamoRouter · Pareto frontier", { size: 14, weight: "semibold" })]
-    if (pluginVersion) header.push(ui.text(`v${pluginVersion}`, { size: 11, color: "text-weaker", tabular: true }))
-    header.push(
-      ui.spacer(),
-      ui.button({
-        text: checkingUpdate ? "…" : l.checkUpdates,
-        size: "small",
-        disabled: loading || updating || checkingUpdate,
-        loading: checkingUpdate,
-        help: l.checkUpdatesTitle,
-        onPress: () => {
-          void checkForUpdates()
-        },
-      }),
-      ui.button({
-        text: updating ? "…" : l.updateModels,
-        size: "small",
-        disabled: loading || updating,
-        loading: updating,
-        help: l.updateModelsTitle,
-        onPress: () => {
-          void updateModels()
-        },
-      }),
-      ui.button({
-        text: l.refresh,
-        size: "small",
-        disabled: loading || updating,
-        loading: loading,
-        help: l.refreshTitle,
-        onPress: () => {
-          void refresh()
-        },
-      }),
-      ui.segmented({
-        items: [
-          { id: "en", label: "EN" },
-          { id: "ru", label: "RU" },
-        ],
-        value: lang,
-        showLabels: true,
-        label: l.language,
-        onChange: (e) => setLang(e.value === "en" ? "en" : "ru"),
-      }),
+    // Header: only the title and the language toggle.
+    children.push(
+      ui.row({ w: "full", gap: 6, align: "center", wrap: true }, [
+        ui.text("TeamoRouter · Pareto frontier", { size: 14, weight: "semibold", grow: 1 }),
+        ui.segmented({
+          items: [
+            { id: "en", label: "EN" },
+            { id: "ru", label: "RU" },
+          ],
+          value: lang,
+          showLabels: true,
+          label: l.language,
+          onChange: (e) => setLang(e.value === "en" ? "en" : "ru"),
+        }),
+      ]),
     )
-    children.push(ui.row({ w: "full", gap: 6, align: "center", wrap: true }, header))
+
+    // Data block: the snapshot timestamp plus the two actions that fetch site data
+    // ("Refresh prices" updates prices only; "Sync models" also adds new models to quality.json).
+    children.push(
+      ui.col({ w: "full", gap: 6 }, [
+        ui.text(l.snapshotLine(fmtTime(at), visible.length, frontier.length, tieredCount), {
+          size: 12,
+          color: "text-weak",
+          tabular: true,
+          wrap: true,
+        }),
+        ui.row({ w: "full", gap: 6, align: "center", wrap: true }, [
+          ui.button({
+            text: l.refresh,
+            size: "small",
+            disabled: loading || updating,
+            loading: loading,
+            help: l.refreshTitle,
+            onPress: () => {
+              void refresh()
+            },
+          }),
+          ui.button({
+            text: l.updateModels,
+            size: "small",
+            variant: "ghost",
+            disabled: loading || updating,
+            loading: updating,
+            help: l.updateModelsTitle,
+            onPress: () => {
+              void updateModels()
+            },
+          }),
+        ]),
+      ]),
+    )
 
     if (updateInfo) {
       children.push(
@@ -1094,47 +1100,6 @@ export default plugin.defineWindow((ctx) => {
         ]),
       )
     }
-
-    if (updateCheck && !checkingUpdate) {
-      if (updateCheck.updateAvailable) {
-        children.push(
-          ui.box({ w: "full", pad: 6, radius: 8, fill: "bg-weak" }, [
-            ui.col({ gap: 2 }, [
-              ui.text(l.updateAvailable(updateCheck.latest, updateCheck.current), { size: 12, color: "text-base", wrap: true }),
-              ui.rich([{ text: l.openRepo, href: updateCheck.url, underline: true, color: "text-interactive" }], {
-                size: 12,
-                onLink: (e) => {
-                  if (e.href) System.OpenExternal(e.href)
-                },
-              }),
-            ]),
-          ]),
-        )
-      } else {
-        children.push(
-          ui.box({ w: "full", pad: 6, radius: 8, fill: "status-success-bg" }, [
-            ui.text(l.upToDate(updateCheck.current), { size: 12, color: "status-success", wrap: true }),
-          ]),
-        )
-      }
-    }
-
-    if (updateCheckError && !checkingUpdate) {
-      children.push(
-        ui.box({ w: "full", pad: 6, radius: 8, fill: "status-danger-bg" }, [
-          ui.text(l.updateCheckFailed(updateCheckError), { size: 12, color: "status-danger", wrap: true }),
-        ]),
-      )
-    }
-
-    children.push(
-      ui.text(l.snapshotLine(fmtTime(at), visible.length, frontier.length, tieredCount), {
-        size: 12,
-        color: "text-weak",
-        tabular: true,
-        wrap: true,
-      }),
-    )
 
     // Filters
     children.push(
@@ -1538,6 +1503,58 @@ export default plugin.defineWindow((ctx) => {
             ),
           ],
         ),
+      )
+    }
+
+    // Footer: plugin itself – version badge and the update check, with its result banners.
+    children.push(
+      ui.row({ w: "full", gap: 6, align: "center", wrap: true, pt: 6 }, [
+        pluginVersion
+          ? ui.text(`v${pluginVersion}`, { size: 11, color: "text-weaker", tabular: true, grow: 1 })
+          : ui.spacer(),
+        ui.button({
+          text: l.checkUpdates,
+          size: "small",
+          variant: "ghost",
+          disabled: loading || updating || checkingUpdate,
+          loading: checkingUpdate,
+          help: l.checkUpdatesTitle,
+          onPress: () => {
+            void checkForUpdates()
+          },
+        }),
+      ]),
+    )
+
+    if (updateCheck && !checkingUpdate) {
+      if (updateCheck.updateAvailable) {
+        children.push(
+          ui.box({ w: "full", pad: 6, radius: 8, fill: "bg-weak" }, [
+            ui.col({ gap: 2 }, [
+              ui.text(l.updateAvailable(updateCheck.latest, updateCheck.current), { size: 12, color: "text-base", wrap: true }),
+              ui.rich([{ text: l.openRepo, href: updateCheck.url, underline: true, color: "text-interactive" }], {
+                size: 12,
+                onLink: (e) => {
+                  if (e.href) System.OpenExternal(e.href)
+                },
+              }),
+            ]),
+          ]),
+        )
+      } else {
+        children.push(
+          ui.box({ w: "full", pad: 6, radius: 8, fill: "status-success-bg" }, [
+            ui.text(l.upToDate(updateCheck.current), { size: 12, color: "status-success", wrap: true }),
+          ]),
+        )
+      }
+    }
+
+    if (updateCheckError && !checkingUpdate) {
+      children.push(
+        ui.box({ w: "full", pad: 6, radius: 8, fill: "status-danger-bg" }, [
+          ui.text(l.updateCheckFailed(updateCheckError), { size: 12, color: "status-danger", wrap: true }),
+        ]),
       )
     }
 
