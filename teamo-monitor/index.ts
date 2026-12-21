@@ -64,6 +64,66 @@ function normDiscount(d: number | null | undefined): number | null {
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
+const REPO_URL = "https://github.com/bddah/opencode-teamo-monitor"
+const FALLBACK_VERSION = "1.2.0"
+
+// Версия плагина читается из package.json рядом с index.ts; константа – запасной вариант.
+function readPluginVersion(): string {
+  try {
+    const raw = JSON.parse(readFileSync(join(__dirname, "package.json"), "utf8")) as { version?: unknown }
+    if (typeof raw.version === "string" && raw.version.trim()) return raw.version.trim()
+  } catch {
+    // package.json недоступен – используем запасную версию
+  }
+  return FALLBACK_VERSION
+}
+
+const pluginVersion = readPluginVersion()
+
+// Сравнение версий по числовым компонентам: 1.10.0 > 1.2.0.
+function parseVersion(v: string): [number, number, number] | null {
+  const m = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?/i.exec(String(v).trim())
+  if (!m) return null
+  return [Number(m[1]), Number(m[2] ?? 0), Number(m[3] ?? 0)]
+}
+
+function compareVersions(a: string, b: string): number | null {
+  const pa = parseVersion(a)
+  const pb = parseVersion(b)
+  if (!pa || !pb) return null
+  for (let i = 0; i < 3; i++) {
+    if (pa[i] !== pb[i]) return pa[i] > pb[i] ? 1 : -1
+  }
+  return 0
+}
+
+async function fetchRemoteText(url: string, timeoutMs: number, signal?: AbortSignal): Promise<string> {
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs)
+  const onAbort = () => ctrl.abort()
+  if (signal) {
+    if (signal.aborted) ctrl.abort()
+    else signal.addEventListener("abort", onAbort, { once: true })
+  }
+  try {
+    const res = await fetch(url, {
+      signal: ctrl.signal,
+      headers: {
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "cache-control": "no-cache",
+      },
+    })
+    if (!res.ok) throw new Error(`HTTP ${res.status} от ${url}`)
+    return await res.text()
+  } catch (e) {
+    if (ctrl.signal.aborted && !signal?.aborted) throw new Error(`таймаут ${timeoutMs} мс`)
+    throw e
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener("abort", onAbort)
+  }
+}
+
 // quality.json перечитывается при изменении mtime – правки подхватываются без
 // перезапуска OpenCode.
 interface QualitySource {
@@ -447,7 +507,8 @@ export default Plugin.define({
       maxSnapshots: 200,
       maxChanges: 200,
       fetchTimeoutMs: 15000,
-      notify: "log", // "log" | "file" | "off" — how significant changes are reported
+      notify: "log", // "log" | "file" | "off" – how significant changes are reported
+      updateUrl: "https://raw.githubusercontent.com/bddah/opencode-teamo-monitor/main/teamo-monitor/package.json",
       ...(ctx.options as Record<string, unknown>),
     } as {
       fetchUrl: string
@@ -462,6 +523,30 @@ export default Plugin.define({
       maxChanges: number
       fetchTimeoutMs: number
       notify: "log" | "file" | "off"
+      updateUrl: string
+    }
+
+    // Проверка обновлений: сравнивает локальную версию с версией в package.json на GitHub (main).
+    async function checkForUpdate(signal?: AbortSignal) {
+      const checkedAt = Date.now()
+      const base = { current: pluginVersion, latest: "", updateAvailable: false, url: REPO_URL, checkedAt, error: "" }
+      try {
+        const url = `${opts.updateUrl}${opts.updateUrl.includes("?") ? "&" : "?"}t=${checkedAt}`
+        const text = await fetchRemoteText(url, opts.fetchTimeoutMs, signal)
+        let json: { version?: unknown }
+        try {
+          json = JSON.parse(text) as { version?: unknown }
+        } catch {
+          throw new Error("не удалось разобрать ответ (не JSON)")
+        }
+        const latest = typeof json.version === "string" ? json.version.trim().replace(/^v/i, "") : ""
+        if (!latest) throw new Error("в ответе нет поля version")
+        const cmp = compareVersions(latest, pluginVersion)
+        if (cmp === null) throw new Error(`не удалось разобрать версию ${latest}`)
+        return { ...base, latest, updateAvailable: cmp > 0 }
+      } catch (e) {
+        return { ...base, error: e instanceof Error ? e.message : String(e) }
+      }
     }
 
     const reportPath = join(__dirname, "report.md")
@@ -660,15 +745,16 @@ export default Plugin.define({
         if (!last) {
           const prices = await fetchPricing(opts.fetchUrl, opts.outputWeight)
           await persistPrices(prices, false)
-          return { at: Date.now(), prices: prices.map(toWire), qualitySource }
+          return { at: Date.now(), prices: prices.map(toWire), qualitySource, version: pluginVersion }
         }
-        return { at: last.at, prices: last.prices.map(toWire), qualitySource }
+        return { at: last.at, prices: last.prices.map(toWire), qualitySource, version: pluginVersion }
       },
       refresh: async (_input, context) => {
         const prices = await fetchPricing(opts.fetchUrl, opts.outputWeight, context.signal)
         await persistPrices(prices, true)
-        return { at: Date.now(), prices: prices.map(toWire), qualitySource: loadQuality().source }
+        return { at: Date.now(), prices: prices.map(toWire), qualitySource: loadQuality().source, version: pluginVersion }
       },
+      checkUpdate: async (_input, context) => checkForUpdate(context?.signal),
       updateModels: async (_input, context) => {
         const prices = await fetchPricing(opts.fetchUrl, opts.outputWeight, context.signal)
         // Синхронизируем карту качества: новые модели получают fallback-оценку.
@@ -696,9 +782,9 @@ export default Plugin.define({
         const qualitySource = loadQuality().source
         if (!last) {
           const prices = await fetchPricing(opts.fetchUrl, opts.outputWeight)
-          return { at: Date.now(), prices: prices.filter((p) => p.tiered).map(toWire), qualitySource }
+          return { at: Date.now(), prices: prices.filter((p) => p.tiered).map(toWire), qualitySource, version: pluginVersion }
         }
-        return { at: last.at, prices: last.prices.filter((p) => p.tiered).map(toWire), qualitySource }
+        return { at: last.at, prices: last.prices.filter((p) => p.tiered).map(toWire), qualitySource, version: pluginVersion }
       },
     })
 
@@ -959,6 +1045,7 @@ export default Plugin.define({
           return {
             content: [
               `Плагин teamo-monitor (глобально)`,
+              `Версия плагина: ${pluginVersion} (${REPO_URL})`,
               `Источник: ${opts.fetchUrl}`,
               `Последняя проверка: ${lastAt}`,
               `Интервал проверки: ${opts.intervalMinutes} мин`,

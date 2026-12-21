@@ -40,6 +40,7 @@ interface Snapshot {
   at: number
   prices: ModelWire[]
   qualitySource?: QualitySource
+  version?: string
 }
 
 type Lang = "en" | "ru"
@@ -54,6 +55,13 @@ const STRINGS = {
     updateModelsTitle: "Перечитать список моделей с teamorouter.com",
     refresh: "Обновить",
     refreshTitle: "Обновить цены",
+    checkUpdates: "Проверить обновления",
+    checkUpdatesTitle: "Проверить на GitHub, вышла ли новая версия плагина",
+    upToDate: (v: string) => `Установлена последняя версия плагина: v${v}`,
+    updateAvailable: (latest: string, current: string) =>
+      `Доступна новая версия плагина: v${latest} (установлена v${current}). Скачайте обновление из репозитория:`,
+    openRepo: "Открыть репозиторий на GitHub",
+    updateCheckFailed: (msg: string) => `Не удалось проверить обновления: ${msg}`,
     language: "Язык интерфейса",
     updateDone: (total: number, added: number) =>
       `Моделей: ${total}. Добавлено новых: ${added}${added ? " (им присвоена базовая оценка качества)" : ""}.`,
@@ -118,6 +126,13 @@ const STRINGS = {
     updateModelsTitle: "Re-read the model list from teamorouter.com",
     refresh: "Refresh",
     refreshTitle: "Refresh prices",
+    checkUpdates: "Check updates",
+    checkUpdatesTitle: "Check GitHub for a newer plugin version",
+    upToDate: (v: string) => `You have the latest plugin version: v${v}`,
+    updateAvailable: (latest: string, current: string) =>
+      `A new plugin version is available: v${latest} (installed v${current}). Download the update from the repository:`,
+    openRepo: "Open the repository on GitHub",
+    updateCheckFailed: (msg: string) => `Could not check for updates: ${msg}`,
     language: "Interface language",
     updateDone: (total: number, added: number) =>
       `Models: ${total}. Newly added: ${added}${added ? " (base quality score assigned)" : ""}.`,
@@ -183,6 +198,8 @@ const DEFAULT_QUALITY_SOURCE: QualitySource = {
   name: "Arena Agent Leaderboard",
   url: "https://arena.ai/leaderboard/agent",
 }
+
+const REPO_URL = "https://github.com/bddah/opencode-teamo-monitor"
 
 const NON_TEXT_MODEL_RE =
   /image|imagine|upscale|video|seedream|nano[\s_-]?banana|flux|imagen|dall-?e|midjourney|\bmj\b|^jev\b|sora|\bveo\b|kling|runway/i
@@ -335,6 +352,10 @@ export default plugin.defineWindow((ctx) => {
   let loading = true
   let updating = false
   let updateInfo: { total: number; added: number } | null = null
+  let pluginVersion: string | null = null
+  let checkingUpdate = false
+  let updateCheck: { current: string; latest: string; updateAvailable: boolean; url: string } | null = null
+  let updateCheckError: string | null = null
   let error: string | null = null
   let selectedID: string | null = null
   let hoverID: string | null = null
@@ -390,6 +411,7 @@ export default plugin.defineWindow((ctx) => {
     if (!data || !Array.isArray(data.prices)) return
     models = data.prices
     at = typeof data.at === "number" ? data.at : null
+    if (typeof data.version === "string" && data.version) pluginVersion = data.version
     const src = data.qualitySource
     if (src && src.url) qualitySource = src
     lastLoadedAt = Date.now()
@@ -439,6 +461,41 @@ export default plugin.defineWindow((ctx) => {
       error = errorText(e)
     } finally {
       updating = false
+      changed.Fire()
+    }
+  }
+
+  async function checkForUpdates() {
+    if (checkingUpdate) return
+    checkingUpdate = true
+    updateCheck = null
+    updateCheckError = null
+    changed.Fire()
+    try {
+      const res = await callRpc<{
+        current: string
+        latest: string
+        updateAvailable: boolean
+        url: string
+        checkedAt: number
+        error: string
+      }>("checkUpdate")
+      if (!res || typeof res !== "object") throw new Error("пустой ответ сервера")
+      if (typeof res.current === "string" && res.current) pluginVersion = res.current
+      if (res.error) {
+        updateCheckError = res.error
+      } else {
+        updateCheck = {
+          current: res.current || pluginVersion || "",
+          latest: res.latest || "",
+          updateAvailable: !!res.updateAvailable,
+          url: res.url || REPO_URL,
+        }
+      }
+    } catch (e) {
+      updateCheckError = errorText(e)
+    } finally {
+      checkingUpdate = false
       changed.Fire()
     }
   }
@@ -983,47 +1040,89 @@ export default plugin.defineWindow((ctx) => {
     const children: UiNode[] = []
 
     // Header
-    children.push(
-      ui.row({ w: "full", gap: 6, align: "center", wrap: true }, [
-        ui.text("TeamoRouter · Pareto frontier", { size: 14, weight: "semibold" }),
-        ui.spacer(),
-        ui.button({
-          text: updating ? "…" : l.updateModels,
-          size: "small",
-          disabled: loading || updating,
-          loading: updating,
-          help: l.updateModelsTitle,
-          onPress: () => {
-            void updateModels()
-          },
-        }),
-        ui.button({
-          text: l.refresh,
-          size: "small",
-          disabled: loading || updating,
-          loading: loading,
-          help: l.refreshTitle,
-          onPress: () => {
-            void refresh()
-          },
-        }),
-        ui.segmented({
-          items: [
-            { id: "en", label: "EN" },
-            { id: "ru", label: "RU" },
-          ],
-          value: lang,
-          showLabels: true,
-          label: l.language,
-          onChange: (e) => setLang(e.value === "en" ? "en" : "ru"),
-        }),
-      ]),
+    const header: UiNode[] = [ui.text("TeamoRouter · Pareto frontier", { size: 14, weight: "semibold" })]
+    if (pluginVersion) header.push(ui.text(`v${pluginVersion}`, { size: 11, color: "text-weaker", tabular: true }))
+    header.push(
+      ui.spacer(),
+      ui.button({
+        text: checkingUpdate ? "…" : l.checkUpdates,
+        size: "small",
+        disabled: loading || updating || checkingUpdate,
+        loading: checkingUpdate,
+        help: l.checkUpdatesTitle,
+        onPress: () => {
+          void checkForUpdates()
+        },
+      }),
+      ui.button({
+        text: updating ? "…" : l.updateModels,
+        size: "small",
+        disabled: loading || updating,
+        loading: updating,
+        help: l.updateModelsTitle,
+        onPress: () => {
+          void updateModels()
+        },
+      }),
+      ui.button({
+        text: l.refresh,
+        size: "small",
+        disabled: loading || updating,
+        loading: loading,
+        help: l.refreshTitle,
+        onPress: () => {
+          void refresh()
+        },
+      }),
+      ui.segmented({
+        items: [
+          { id: "en", label: "EN" },
+          { id: "ru", label: "RU" },
+        ],
+        value: lang,
+        showLabels: true,
+        label: l.language,
+        onChange: (e) => setLang(e.value === "en" ? "en" : "ru"),
+      }),
     )
+    children.push(ui.row({ w: "full", gap: 6, align: "center", wrap: true }, header))
 
     if (updateInfo) {
       children.push(
         ui.box({ w: "full", pad: 6, radius: 8, fill: "status-success-bg" }, [
           ui.text(l.updateDone(updateInfo.total, updateInfo.added), { size: 12, color: "status-success", wrap: true }),
+        ]),
+      )
+    }
+
+    if (updateCheck && !checkingUpdate) {
+      if (updateCheck.updateAvailable) {
+        children.push(
+          ui.box({ w: "full", pad: 6, radius: 8, fill: "bg-weak" }, [
+            ui.col({ gap: 2 }, [
+              ui.text(l.updateAvailable(updateCheck.latest, updateCheck.current), { size: 12, color: "text-base", wrap: true }),
+              ui.rich([{ text: l.openRepo, href: updateCheck.url, underline: true, color: "text-interactive" }], {
+                size: 12,
+                onLink: (e) => {
+                  if (e.href) System.OpenExternal(e.href)
+                },
+              }),
+            ]),
+          ]),
+        )
+      } else {
+        children.push(
+          ui.box({ w: "full", pad: 6, radius: 8, fill: "status-success-bg" }, [
+            ui.text(l.upToDate(updateCheck.current), { size: 12, color: "status-success", wrap: true }),
+          ]),
+        )
+      }
+    }
+
+    if (updateCheckError && !checkingUpdate) {
+      children.push(
+        ui.box({ w: "full", pad: 6, radius: 8, fill: "status-danger-bg" }, [
+          ui.text(l.updateCheckFailed(updateCheckError), { size: 12, color: "status-danger", wrap: true }),
         ]),
       )
     }

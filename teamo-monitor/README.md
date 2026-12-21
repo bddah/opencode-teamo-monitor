@@ -30,8 +30,8 @@ GUI-часть (панель Pareto frontier для Desktop) живёт в со�
     часов (по умолчанию 24), плюс последние изменения скидок за окно.
   - `teamo.changes` – последние зафиксированные изменения цен, тарифов и скидок
     (`type`: `all` | `price` | `discount`).
-  - `teamo.status` – состояние мониторинга (последняя проверка, интервал, число
-    снапшотов, моделей с тарифами, статистика скидок и последнее изменение скидки).
+  - `teamo.status` – состояние мониторинга (версия плагина, последняя проверка, интервал,
+    число снапшотов, моделей с тарифами, статистика скидок и последнее изменение скидки).
 - **Отчёт** – при любых изменениях (цены, тарифы, скидки, новые/исчезнувшие модели)
   пишется `report.md` рядом с плагином, включая разделы «Скидки» и «Тарифы по длине
   контекста».
@@ -86,6 +86,23 @@ TeamoRouter продаёт многие модели ниже прайса. На
 - История при `maxSnapshots: 200` и интервале 20 минут покрывает около 2,8 суток;
   один снапшот занимает около 30 КБ.
 
+## Версия и проверка обновлений
+
+Версия плагина хранится в `package.json` рядом с `index.ts` (та же версия – в
+`../teamo-pareto/package.json` и `../teamo-pareto/gui/plugin.toml`), читается при
+запуске и возвращается в ответах RPC `snapshot`, `refresh`, `tieredPricing`,
+`checkUpdate` полем `version`; `teamo.status` выводит её строкой «Версия плагина».
+
+RPC `checkUpdate` забирает `package.json` из ветки `main` репозитория на GitHub
+(опция `updateUrl`, по умолчанию
+`https://raw.githubusercontent.com/bddah/opencode-teamo-monitor/main/teamo-monitor/package.json`)
+с таймаутом `fetchTimeoutMs`, сравнивает версии численно (`1.10.0 > 1.2.0`) и
+возвращает `{ current, latest, updateAvailable, url, checkedAt, error }`. Ошибки
+сети, HTTP и разбора не выбрасываются, а возвращаются в `error` (при этом
+`updateAvailable: false`, `latest: ""`). Кнопка «Проверить обновления» в GUI
+вызывает этот метод и показывает баннер: «Установлена последняя версия» либо
+«Доступна новая версия …» со ссылкой на репозиторий.
+
 ## Настройка
 
 Плагин регистрируется в глобальном `~/.config/opencode/opencode.jsonc` вместе
@@ -125,11 +142,13 @@ TeamoRouter продаёт многие модели ниже прайса. На
 | `excludeFree` | `true` | Исключать Free-модели из топа |
 | `maxSnapshots` | `200` | Глубина истории (при 20 мин – около 2,8 суток) |
 | `maxChanges` | `200` | Сколько последних событий изменений хранить |
-| `fetchTimeoutMs` | `15000` | Таймаут загрузки страницы, мс |
+| `fetchTimeoutMs` | `15000` | Таймаут загрузки страницы и проверки обновлений, мс |
 | `notify` | `log` | `log` (консоль сервера), `file` (report.md) или `off` |
+| `updateUrl` | `raw.githubusercontent.com/.../main/teamo-monitor/package.json` | Откуда `checkUpdate` берёт последнюю версию |
 
 ## RPC (для GUI-части)
 
-Методы `TeamoRpc`: `snapshot`, `refresh`, `updateModels`, `tieredPricing`.
+Методы `TeamoRpc`: `snapshot`, `refresh`, `updateModels`, `tieredPricing`, `checkUpdate`.
+Ответы `snapshot`/`refresh`/`tieredPricing` дополнительно содержат `version` – версию плагина.
 Контракт описан в `rpc.ts` (копия в `../teamo-pareto/rpc.ts` – при изменении
 обновлять оба файла).

@@ -35,8 +35,22 @@ const qualitySourceSchema = {
 
 const snapshotOutput = {
   type: "object",
-  properties: { at: { type: "number" }, prices: { type: "array" }, qualitySource: qualitySourceSchema },
+  properties: { at: { type: "number" }, prices: { type: "array" }, qualitySource: qualitySourceSchema, version: { type: "string" } },
   required: ["at", "prices"],
+  additionalProperties: false,
+} as const
+
+const checkUpdateOutput = {
+  type: "object",
+  properties: {
+    current: { type: "string" },
+    latest: { type: "string" },
+    updateAvailable: { type: "boolean" },
+    url: { type: "string" },
+    checkedAt: { type: "number" },
+    error: { type: "string" },
+  },
+  required: ["current", "latest", "updateAvailable", "url", "checkedAt", "error"],
   additionalProperties: false,
 } as const
 
@@ -71,6 +85,11 @@ export const TeamoRpc = Rpc.define({
     tieredPricing: {
       input: { type: "object", additionalProperties: false },
       output: snapshotOutput,
+    },
+    // Compare the installed plugin version with the version published in the GitHub repository.
+    checkUpdate: {
+      input: { type: "object", additionalProperties: false },
+      output: checkUpdateOutput,
     },
   },
   events: {},
