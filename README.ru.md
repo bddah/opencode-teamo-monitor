@@ -1,5 +1,8 @@
 # opencode-teamo-monitor
 
+> [!WARNING]
+> **Репозиторий устарел:** его заменил [opencode-model-hub](https://github.com/bddah/opencode-model-hub) – единый плагин с мониторингом TeamoRouter, панелью Pareto frontier, переключателями провайдеров и моделей и анализом моделей. Этот репозиторий оставлен для истории и больше не поддерживается.
+
 [English](README.md) | **Русский**
 
 Плагины OpenCode V2 для мониторинга цен [TeamoRouter](https://teamorouter.com/#pricing) и отображения моделей с лучшим соотношением **цена / качество** через **Pareto frontier** в OpenCode Desktop.

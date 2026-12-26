@@ -1,5 +1,8 @@
 # opencode-teamo-monitor
 
+> [!WARNING]
+> **Deprecated:** this repository is superseded by [opencode-model-hub](https://github.com/bddah/opencode-model-hub), which combines TeamoRouter monitoring, the Pareto frontier panel, provider and model toggles and model analysis in one plugin. This repository is kept for history and is no longer maintained.
+
 **English** | [Русский](README.ru.md)
 
 OpenCode V2 plugins for monitoring [TeamoRouter](https://teamorouter.com/#pricing) pricing and showing the best **price / quality** models via a **Pareto frontier** panel in OpenCode Desktop.
